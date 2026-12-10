@@ -159,6 +159,13 @@ enum class PlannerSection(
     )
 }
 
+data class CalendarAccountOption(
+    val id: Long,
+    val displayName: String,
+    val accountName: String,
+    val isGoogle: Boolean
+)
+
 data class CheckItem(
     val id: Long = System.nanoTime(),
     val text: String,
@@ -202,49 +209,73 @@ object GoogleCalendarSyncHelper {
         return readGranted && writeGranted
     }
 
-    private fun getGoogleCalendarId(context: Context): Long? {
+    fun getAvailableCalendars(context: Context): List<CalendarAccountOption> {
+        if (!hasPermissions(context)) return emptyList()
+
         val projection = arrayOf(
             CalendarContract.Calendars._ID,
+            CalendarContract.Calendars.ACCOUNT_NAME,
             CalendarContract.Calendars.ACCOUNT_TYPE,
-            CalendarContract.Calendars.IS_PRIMARY,
-            CalendarContract.Calendars.VISIBLE,
+            CalendarContract.Calendars.CALENDAR_DISPLAY_NAME,
             CalendarContract.Calendars.CALENDAR_ACCESS_LEVEL
         )
 
         val selection = "${CalendarContract.Calendars.CALENDAR_ACCESS_LEVEL} >= ?"
         val selectionArgs = arrayOf(CalendarContract.Calendars.CAL_ACCESS_CONTRIBUTOR.toString())
 
-        context.contentResolver.query(
-            CalendarContract.Calendars.CONTENT_URI,
-            projection,
-            selection,
-            selectionArgs,
-            null
-        )?.use { cursor ->
-            var googlePrimaryId: Long? = null
-            var anyGoogleVisibleId: Long? = null
-            var fallbackId: Long? = null
+        val list = mutableListOf<CalendarAccountOption>()
+        try {
+            context.contentResolver.query(
+                CalendarContract.Calendars.CONTENT_URI,
+                projection,
+                selection,
+                selectionArgs,
+                null
+            )?.use { cursor ->
+                while (cursor.moveToNext()) {
+                    val id = cursor.getLong(0)
+                    val accountName = cursor.getString(1) ?: "Local"
+                    val accountType = cursor.getString(2) ?: ""
+                    val displayName = cursor.getString(3) ?: accountName
+                    val isGoogle = accountType == "com.google"
 
-            while (cursor.moveToNext()) {
-                val id = cursor.getLong(0)
-                val accountType = cursor.getString(1) ?: ""
-                val isPrimary = cursor.getInt(2) == 1
-                val isVisible = cursor.getInt(3) == 1
-
-                if (accountType == "com.google" && isPrimary) {
-                    googlePrimaryId = id
-                } else if (accountType == "com.google" && isVisible && anyGoogleVisibleId == null) {
-                    anyGoogleVisibleId = id
-                } else if (isVisible && fallbackId == null) {
-                    fallbackId = id
+                    list.add(
+                        CalendarAccountOption(
+                            id = id,
+                            displayName = displayName,
+                            accountName = accountName,
+                            isGoogle = isGoogle
+                        )
+                    )
                 }
             }
-            return googlePrimaryId ?: anyGoogleVisibleId ?: fallbackId
+        } catch (_: Exception) {
         }
-        return null
+
+        return list.sortedByDescending {
+            when {
+                it.isGoogle && it.accountName.contains("@") &&
+                        (it.displayName.equals(it.accountName, true) || it.displayName.equals("Eventos", true)) -> 3
+                it.isGoogle -> 2
+                else -> 1
+            }
+        }
     }
 
-    fun importEventsForDate(context: Context, date: LocalDate): List<CheckItem> {
+    fun resolveTargetCalendar(context: Context, savedCalendarId: Long?): CalendarAccountOption? {
+        val available = getAvailableCalendars(context)
+        if (available.isEmpty()) return null
+        if (savedCalendarId != null && savedCalendarId > 0L) {
+            available.find { it.id == savedCalendarId }?.let { return it }
+        }
+        return available.first()
+    }
+
+    fun importEventsForDate(
+        context: Context,
+        date: LocalDate,
+        targetCalendarId: Long? = null
+    ): List<CheckItem> {
         if (!hasPermissions(context)) return emptyList()
 
         val zone = ZoneId.systemDefault()
@@ -254,11 +285,21 @@ object GoogleCalendarSyncHelper {
         val projection = arrayOf(
             CalendarContract.Events._ID,
             CalendarContract.Events.TITLE,
-            CalendarContract.Events.DTSTART
+            CalendarContract.Events.DTSTART,
+            CalendarContract.Events.CALENDAR_ID
         )
 
-        val selection = "(${CalendarContract.Events.DTSTART} >= ?) AND (${CalendarContract.Events.DTSTART} <= ?) AND (${CalendarContract.Events.DELETED} != 1)"
-        val selectionArgs = arrayOf(startMillis.toString(), endMillis.toString())
+        val selection = if (targetCalendarId != null && targetCalendarId > 0L) {
+            "(${CalendarContract.Events.DTSTART} >= ?) AND (${CalendarContract.Events.DTSTART} <= ?) AND (${CalendarContract.Events.DELETED} != 1) AND (${CalendarContract.Events.CALENDAR_ID} = ?)"
+        } else {
+            "(${CalendarContract.Events.DTSTART} >= ?) AND (${CalendarContract.Events.DTSTART} <= ?) AND (${CalendarContract.Events.DELETED} != 1)"
+        }
+
+        val selectionArgs = if (targetCalendarId != null && targetCalendarId > 0L) {
+            arrayOf(startMillis.toString(), endMillis.toString(), targetCalendarId.toString())
+        } else {
+            arrayOf(startMillis.toString(), endMillis.toString())
+        }
 
         val imported = mutableListOf<CheckItem>()
         try {
@@ -289,14 +330,22 @@ object GoogleCalendarSyncHelper {
         return imported
     }
 
-    fun exportTaskToCalendar(context: Context, title: String, date: LocalDate): Long? {
+    fun exportTaskToCalendar(
+        context: Context,
+        title: String,
+        date: LocalDate,
+        savedCalendarId: Long?,
+        showToast: Boolean = true
+    ): Long? {
         if (!hasPermissions(context)) {
-            Toast.makeText(context, "Sem permissão de Agenda.", Toast.LENGTH_SHORT).show()
+            if (showToast) Toast.makeText(context, "Sem permissão de Agenda.", Toast.LENGTH_SHORT).show()
             return null
         }
-        val calendarId = getGoogleCalendarId(context)
-        if (calendarId == null) {
-            Toast.makeText(context, "Nenhuma conta Google Agenda encontrada.", Toast.LENGTH_LONG).show()
+        val targetCalendar = resolveTargetCalendar(context, savedCalendarId)
+        if (targetCalendar == null) {
+            if (showToast) {
+                Toast.makeText(context, "Nenhuma conta Google Agenda encontrada.", Toast.LENGTH_LONG).show()
+            }
             return null
         }
 
@@ -311,15 +360,23 @@ object GoogleCalendarSyncHelper {
             put(CalendarContract.Events.DTEND, endMillis)
             put(CalendarContract.Events.TITLE, title)
             put(CalendarContract.Events.DESCRIPTION, "Sincronizado pelo Meu Planner")
-            put(CalendarContract.Events.CALENDAR_ID, calendarId)
+            put(CalendarContract.Events.CALENDAR_ID, targetCalendar.id)
             put(CalendarContract.Events.EVENT_TIMEZONE, TimeZone.getDefault().id)
         }
 
         return try {
             val uri = context.contentResolver.insert(CalendarContract.Events.CONTENT_URI, values)
-            uri?.lastPathSegment?.toLongOrNull()
+            val eventId = uri?.lastPathSegment?.toLongOrNull()
+            if (eventId != null && showToast) {
+                Toast.makeText(
+                    context,
+                    "Salvo na agenda: ${targetCalendar.accountName}",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+            eventId
         } catch (e: Exception) {
-            Toast.makeText(context, "Erro ao salvar: ${e.message}", Toast.LENGTH_LONG).show()
+            if (showToast) Toast.makeText(context, "Erro ao salvar: ${e.message}", Toast.LENGTH_LONG).show()
             null
         }
     }
@@ -328,6 +385,15 @@ object GoogleCalendarSyncHelper {
 // ==================== PERSISTÊNCIA LOCAL ====================
 class PlannerStorage(context: Context) {
     private val prefs = context.getSharedPreferences("planner_digital_prefs", Context.MODE_PRIVATE)
+
+    fun saveSelectedCalendarId(id: Long) {
+        prefs.edit().putLong("selected_google_calendar_id", id).apply()
+    }
+
+    fun loadSelectedCalendarId(): Long? {
+        val id = prefs.getLong("selected_google_calendar_id", -1L)
+        return if (id > 0L) id else null
+    }
 
     fun saveCheckList(key: String, list: List<CheckItem>) {
         val array = JSONArray()
@@ -468,7 +534,6 @@ class PlannerStorage(context: Context) {
         }
     }
 
-    // Persistência do Calendário Menstrual
     fun savePeriodDays(days: Set<String>) {
         prefs.edit().putStringSet("menstrual_days", days).apply()
     }
@@ -494,6 +559,11 @@ fun PlannerMainScreen() {
     var selectedDate by remember { mutableStateOf(LocalDate.now()) }
     var viewMode by remember { mutableStateOf(PlannerViewMode.DIARIO) }
     var activeSection by remember { mutableStateOf(PlannerSection.TAREFAS) }
+
+    // Conta / agenda selecionada pelo usuário
+    var selectedCalendarId by remember { mutableStateOf(storage.loadSelectedCalendarId()) }
+    var showCalendarPickerDialog by remember { mutableStateOf(false) }
+    var availableCalendars by remember { mutableStateOf<List<CalendarAccountOption>>(emptyList()) }
 
     val dailyTasksKey = "daily_tasks_$selectedDate"
     val dailyTasks = remember { mutableStateListOf<CheckItem>() }
@@ -588,7 +658,6 @@ fun PlannerMainScreen() {
         }
     }
 
-    // Estados do Calendário Menstrual
     val periodDays = remember {
         mutableStateListOf<String>().apply {
             addAll(storage.loadPeriodDays())
@@ -599,9 +668,14 @@ fun PlannerMainScreen() {
     fun syncWithGoogleCalendar(targetDate: LocalDate, showFeedback: Boolean = false) {
         if (!GoogleCalendarSyncHelper.hasPermissions(context)) return
 
+        val resolved = GoogleCalendarSyncHelper.resolveTargetCalendar(context, selectedCalendarId)
         val keyForDate = "daily_tasks_$targetDate"
 
-        val importedEvents = GoogleCalendarSyncHelper.importEventsForDate(context, targetDate)
+        val importedEvents = GoogleCalendarSyncHelper.importEventsForDate(
+            context = context,
+            date = targetDate,
+            targetCalendarId = resolved?.id
+        )
         var addedCount = 0
         importedEvents.forEach { eventItem ->
             val alreadyExists = dailyTasks.any {
@@ -618,7 +692,13 @@ fun PlannerMainScreen() {
         for (i in dailyTasks.indices) {
             val task = dailyTasks[i]
             if (task.calendarEventId == null && !task.isDone) {
-                val createdId = GoogleCalendarSyncHelper.exportTaskToCalendar(context, task.text, targetDate)
+                val createdId = GoogleCalendarSyncHelper.exportTaskToCalendar(
+                    context = context,
+                    title = task.text,
+                    date = targetDate,
+                    savedCalendarId = resolved?.id,
+                    showToast = false
+                )
                 if (createdId != null) {
                     dailyTasks[i] = task.copy(calendarEventId = createdId, tag = "Google Agenda")
                     exportedCount++
@@ -629,9 +709,10 @@ fun PlannerMainScreen() {
         storage.saveCheckList(keyForDate, dailyTasks)
 
         if (showFeedback) {
+            val accountMsg = resolved?.accountName ?: "Agenda"
             Toast.makeText(
                 context,
-                "Agenda sincronizada: $addedCount importado(s), $exportedCount enviado(s).",
+                "$accountMsg: $addedCount importado(s), $exportedCount enviado(s).",
                 Toast.LENGTH_SHORT
             ).show()
         }
@@ -642,6 +723,7 @@ fun PlannerMainScreen() {
     ) { permissions ->
         val granted = permissions.values.all { it }
         if (granted) {
+            availableCalendars = GoogleCalendarSyncHelper.getAvailableCalendars(context)
             syncWithGoogleCalendar(selectedDate, showFeedback = true)
         } else {
             Toast.makeText(
@@ -667,6 +749,7 @@ fun PlannerMainScreen() {
         dailyTasks.addAll(storage.loadCheckList(currentKey, defaultToday))
 
         if (GoogleCalendarSyncHelper.hasPermissions(context)) {
+            availableCalendars = GoogleCalendarSyncHelper.getAvailableCalendars(context)
             syncWithGoogleCalendar(selectedDate, showFeedback = false)
         } else {
             permissionLauncher.launch(
@@ -676,6 +759,84 @@ fun PlannerMainScreen() {
                 )
             )
         }
+    }
+
+    // Diálogo para escolher qual conta / agenda sincronizar
+    if (showCalendarPickerDialog) {
+        AlertDialog(
+            onDismissRequest = { showCalendarPickerDialog = false },
+            containerColor = CardWhite,
+            title = {
+                Text(
+                    text = "Escolher Conta da Agenda",
+                    fontWeight = FontWeight.Bold,
+                    color = TextDark
+                )
+            },
+            text = {
+                if (availableCalendars.isEmpty()) {
+                    Text(
+                        text = "Nenhuma conta Google Agenda encontrada nas configurações deste celular.",
+                        fontSize = 13.sp,
+                        color = TextMuted
+                    )
+                } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = "Selecione em qual e-mail suas tarefas devem ser salvas:",
+                            fontSize = 13.sp,
+                            color = TextMuted
+                        )
+                        val currentResolvedId = GoogleCalendarSyncHelper.resolveTargetCalendar(
+                            context, selectedCalendarId
+                        )?.id
+
+                        availableCalendars.forEach { cal ->
+                            val isSelected = cal.id == currentResolvedId
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(if (isSelected) RoseLight else BgCream)
+                                    .clickable {
+                                        selectedCalendarId = cal.id
+                                        storage.saveSelectedCalendarId(cal.id)
+                                        showCalendarPickerDialog = false
+                                        syncWithGoogleCalendar(selectedDate, showFeedback = true)
+                                    }
+                                    .padding(12.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                RadioButton(
+                                    selected = isSelected,
+                                    onClick = null,
+                                    colors = RadioButtonDefaults.colors(selectedColor = RosePrimary)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Column {
+                                    Text(
+                                        text = cal.displayName,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 14.sp,
+                                        color = TextDark
+                                    )
+                                    Text(
+                                        text = cal.accountName,
+                                        fontSize = 12.sp,
+                                        color = TextMuted
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showCalendarPickerDialog = false }) {
+                    Text("Fechar", color = RosePrimary, fontWeight = FontWeight.Bold)
+                }
+            }
+        )
     }
 
     Scaffold(
@@ -688,6 +849,19 @@ fun PlannerMainScreen() {
                 onGoToToday = {
                     selectedDate = LocalDate.now()
                     viewMode = PlannerViewMode.DIARIO
+                },
+                onOpenCalendarAccountPicker = {
+                    if (GoogleCalendarSyncHelper.hasPermissions(context)) {
+                        availableCalendars = GoogleCalendarSyncHelper.getAvailableCalendars(context)
+                        showCalendarPickerDialog = true
+                    } else {
+                        permissionLauncher.launch(
+                            arrayOf(
+                                Manifest.permission.READ_CALENDAR,
+                                Manifest.permission.WRITE_CALENDAR
+                            )
+                        )
+                    }
                 },
                 onSyncGoogleCalendar = {
                     if (GoogleCalendarSyncHelper.hasPermissions(context)) {
@@ -769,17 +943,13 @@ fun PlannerMainScreen() {
                         onSaveNotes = { storage.saveNotes(notesList) },
                         onExportTaskToGoogleCalendar = { taskTitle ->
                             if (GoogleCalendarSyncHelper.hasPermissions(context)) {
-                                val id = GoogleCalendarSyncHelper.exportTaskToCalendar(
-                                    context, taskTitle, selectedDate
+                                GoogleCalendarSyncHelper.exportTaskToCalendar(
+                                    context = context,
+                                    title = taskTitle,
+                                    date = selectedDate,
+                                    savedCalendarId = selectedCalendarId,
+                                    showToast = true
                                 )
-                                if (id != null) {
-                                    Toast.makeText(
-                                        context,
-                                        "Salvo no Google Agenda!",
-                                        Toast.LENGTH_SHORT
-                                    ).show()
-                                }
-                                id
                             } else {
                                 permissionLauncher.launch(
                                     arrayOf(
@@ -803,6 +973,7 @@ fun PlannerHeader(
     viewMode: PlannerViewMode,
     onViewModeChange: (PlannerViewMode) -> Unit,
     onGoToToday: () -> Unit,
+    onOpenCalendarAccountPicker: () -> Unit,
     onSyncGoogleCalendar: () -> Unit
 ) {
     val localePt = Locale("pt", "BR")
@@ -819,7 +990,7 @@ fun PlannerHeader(
             modifier = Modifier
                 .fillMaxWidth()
                 .statusBarsPadding()
-                .padding(horizontal = 20.dp, vertical = 14.dp)
+                .padding(horizontal = 18.dp, vertical = 14.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -836,7 +1007,7 @@ fun PlannerHeader(
                     )
                     Text(
                         text = "$monthName ${selectedDate.year}",
-                        fontSize = 21.sp,
+                        fontSize = 20.sp,
                         fontWeight = FontWeight.Bold,
                         color = TextDark
                     )
@@ -846,7 +1017,6 @@ fun PlannerHeader(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    // Atalho rápido para voltar para Hoje sempre que estiver em outra data
                     if (!isToday || viewMode != PlannerViewMode.DIARIO) {
                         OutlinedButton(
                             onClick = onGoToToday,
@@ -854,13 +1024,6 @@ fun PlannerHeader(
                             border = BorderStroke(1.dp, RosePrimary),
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
                         ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Today,
-                                contentDescription = "Voltar para Hoje",
-                                tint = RosePrimary,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(modifier = Modifier.width(4.dp))
                             Text(
                                 text = "Hoje",
                                 fontSize = 12.sp,
@@ -868,6 +1031,22 @@ fun PlannerHeader(
                                 color = RosePrimary
                             )
                         }
+                    }
+
+                    // Botão para escolher o e-mail da Agenda
+                    IconButton(
+                        onClick = onOpenCalendarAccountPicker,
+                        modifier = Modifier
+                            .size(36.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(BgCream)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.AccountCircle,
+                            contentDescription = "Escolher e-mail da Agenda",
+                            tint = RosePrimary,
+                            modifier = Modifier.size(20.dp)
+                        )
                     }
 
                     FilledTonalButton(
@@ -1037,15 +1216,12 @@ fun MonthlyView(
     val firstDayOfWeek = yearMonth.atDay(1).dayOfWeek.value % 7
     val weekDays = listOf("Dom", "Seg", "Ter", "Qua", "Qui", "Sex", "Sáb")
 
-    // Alterna entre tocar para abrir o dia ou tocar para registrar menstruação
     var menstrualEditMode by remember { mutableStateOf(false) }
 
-    // Cálculo de previsão do próximo ciclo baseado no início mais recente marcado
     val parsedPeriodDates = remember(periodDays.toList()) {
         periodDays.mapNotNull { runCatching { LocalDate.parse(it) }.getOrNull() }.sorted()
     }
 
-    // Encontra o primeiro dia do último fluxo registrado (dia em que o dia anterior não estava marcado)
     val lastCycleStart = remember(parsedPeriodDates) {
         parsedPeriodDates.lastOrNull { d -> !parsedPeriodDates.contains(d.minusDays(1)) }
     }
@@ -1092,7 +1268,6 @@ fun MonthlyView(
             }
         }
 
-        // Grade do Calendário Mensal
         item {
             Card(
                 shape = RoundedCornerShape(22.dp),
@@ -1198,7 +1373,6 @@ fun MonthlyView(
                     HorizontalDivider(color = SandBeige)
                     Spacer(modifier = Modifier.height(10.dp))
 
-                    // Legenda visual do ciclo
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceAround,
@@ -1212,7 +1386,6 @@ fun MonthlyView(
             }
         }
 
-        // Painel de Controle do Calendário Menstrual
         item {
             Card(
                 shape = RoundedCornerShape(20.dp),
@@ -1222,49 +1395,45 @@ fun MonthlyView(
                 Column(modifier = Modifier.padding(16.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Box(
-                                modifier = Modifier
-                                    .size(36.dp)
-                                    .clip(CircleShape)
-                                    .background(PeriodSoftBg),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.WaterDrop,
-                                    contentDescription = "Ciclo Menstrual",
-                                    tint = PeriodCoral,
-                                    modifier = Modifier.size(20.dp)
-                                )
-                            }
-                            Spacer(modifier = Modifier.width(10.dp))
-                            Column {
-                                Text(
-                                    text = "Calendário Menstrual",
-                                    fontSize = 15.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = TextDark
-                                )
-                                Text(
-                                    text = if (lastCycleStart != null) {
-                                        val nextDate = lastCycleStart.plusDays(cycleLength.toLong())
-                                        "Próximo ciclo previsto: ${nextDate.format(DateTimeFormatter.ofPattern("dd/MM"))}"
-                                    } else {
-                                        "Ative para marcar seus dias no calendário"
-                                    },
-                                    fontSize = 12.sp,
-                                    color = TextMuted
-                                )
-                            }
+                        Box(
+                            modifier = Modifier
+                                .size(36.dp)
+                                .clip(CircleShape)
+                                .background(PeriodSoftBg),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.WaterDrop,
+                                contentDescription = "Ciclo Menstrual",
+                                tint = PeriodCoral,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Column {
+                            Text(
+                                text = "Calendário Menstrual",
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = TextDark
+                            )
+                            Text(
+                                text = if (lastCycleStart != null) {
+                                    val nextDate = lastCycleStart.plusDays(cycleLength.toLong())
+                                    "Próximo ciclo previsto: ${nextDate.format(DateTimeFormatter.ofPattern("dd/MM"))}"
+                                } else {
+                                    "Ative para marcar seus dias no calendário"
+                                },
+                                fontSize = 12.sp,
+                                color = TextMuted
+                            )
                         }
                     }
 
                     Spacer(modifier = Modifier.height(12.dp))
 
-                    // Botão para ativar/desativar marcação de dias no calendário
                     Button(
                         onClick = { menstrualEditMode = !menstrualEditMode },
                         modifier = Modifier.fillMaxWidth(),
@@ -1289,7 +1458,6 @@ fun MonthlyView(
 
                     Spacer(modifier = Modifier.height(12.dp))
 
-                    // Ajuste de duração do ciclo
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1378,7 +1546,6 @@ fun DailyView(
     val isToday = selectedDate == LocalDate.now()
 
     Column(modifier = Modifier.fillMaxSize()) {
-        // 1. Navegação do dia (FIXO)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1450,7 +1617,6 @@ fun DailyView(
             }
         }
 
-        // 2. Carrossel horizontal das 7 abas (FIXO)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1496,7 +1662,6 @@ fun DailyView(
 
         Spacer(modifier = Modifier.height(8.dp))
 
-        // 3. Banner explicativo da aba selecionada (FIXO)
         Box(modifier = Modifier.padding(horizontal = 16.dp)) {
             SectionBanner(
                 title = activeSection.bannerTitle,
@@ -1507,7 +1672,6 @@ fun DailyView(
 
         Spacer(modifier = Modifier.height(8.dp))
 
-        // 4. Área abaixo do banner: TUDO aqui dentro rola livremente
         Box(
             modifier = Modifier
                 .weight(1f)
@@ -1868,7 +2032,6 @@ fun MoodDiarySection(
         verticalArrangement = Arrangement.spacedBy(10.dp),
         contentPadding = PaddingValues(top = 4.dp, bottom = 28.dp)
     ) {
-        // Cartão para novo registro na data selecionada
         item {
             Card(
                 modifier = Modifier.fillMaxWidth(),
@@ -1953,7 +2116,6 @@ fun MoodDiarySection(
             }
         }
 
-        // Barra de filtro: Apenas este dia vs Ver todos
         item {
             Row(
                 modifier = Modifier.fillMaxWidth(),
