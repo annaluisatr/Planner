@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="shortcut_new_task"
+        android:enabled="true"
+        android:icon="@android:drawable/ic_input_add"
+        android:shortcutShortLabel="@string/shortcut_task_short"
+        android:shortcutLongLabel="@string/shortcut_task_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="com.example.plannerdigital"
+            android:targetClass="com.example.plannerdigital.MainActivity">
+            <extra android:name="open_section" android:value="TAREFAS" />
+        </intent>
+    </shortcut>
+
+    <shortcut
+        android:shortcutId="shortcut_diary"
+        android:enabled="true"
+        android:icon="@android:drawable/ic_menu_edit"
+        android:shortcutShortLabel="@string/shortcut_diary_short"
+        android:shortcutLongLabel="@string/shortcut_diary_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="com.example.plannerdigital"
+            android:targetClass="com.example.plannerdigital.MainActivity">
+            <extra android:name="open_section" android:value="SENTIMENTOS" />
+        </intent>
+    </shortcut>
+
+    <shortcut
+        android:shortcutId="shortcut_cycle"
+        android:enabled="true"
+        android:icon="@android:drawable/ic_menu_my_calendar"
+        android:shortcutShortLabel="@string/shortcut_cycle_short"
+        android:shortcutLongLabel="@string/shortcut_cycle_long">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="com.example.plannerdigital"
+            android:targetClass="com.example.plannerdigital.MainActivity">
+            <extra android:name="open_view" android:value="MENSAL" />
+        </intent>
+    </shortcut>
+</shortcuts>
