@@ -18,11 +18,12 @@ import android.os.Build
 import android.os.Bundle
 import android.util.Base64
 import android.widget.Toast
-import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.biometric.BiometricManager
+import androidx.biometric.BiometricPrompt
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
@@ -69,6 +70,10 @@ import androidx.compose.ui.window.Dialog
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
+import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
@@ -115,6 +120,20 @@ val MedTeal = Color(0xFF6B9E9B)
 val MedSoftBg = Color(0xFFE5F2F1)
 val TextDark = Color(0xFF3E3636)
 val TextMuted = Color(0xFF8C7F7F)
+
+// ==================== RECEPTOR DE REINICIALIZAÇÃO (BOOT_COMPLETED) ====================
+class BootCompletedReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        val action = intent.action ?: return
+        if (action == Intent.ACTION_BOOT_COMPLETED ||
+            action == "android.intent.action.QUICKBOOT_POWERON" ||
+            action == Intent.ACTION_MY_PACKAGE_REPLACED
+        ) {
+            val storage = PlannerStorage(context)
+            storage.rescheduleAllActiveReminders()
+        }
+    }
+}
 
 // ==================== RECEPTOR DE NOTIFICAÇÕES (MEDICAÇÕES & TAREFAS) ====================
 class PlannerReminderReceiver : BroadcastReceiver() {
@@ -272,14 +291,197 @@ object ReminderScheduler {
     }
 }
 
-class MainActivity : ComponentActivity() {
+// ==================== AUTENTICAÇÃO BIOMÉTRICA / PIN DO APARELHO ====================
+object BiometricLockHelper {
+    private const val ALLOWED_AUTHENTICATORS =
+        BiometricManager.Authenticators.BIOMETRIC_STRONG or
+            BiometricManager.Authenticators.BIOMETRIC_WEAK or
+            BiometricManager.Authenticators.DEVICE_CREDENTIAL
+
+    fun canAuthenticate(context: Context): Boolean {
+        val manager = BiometricManager.from(context)
+        return manager.canAuthenticate(ALLOWED_AUTHENTICATORS) == BiometricManager.BIOMETRIC_SUCCESS
+    }
+
+    fun authenticate(
+        activity: FragmentActivity,
+        title: String = "Desbloquear Meu Planner",
+        subtitle: String = "Confirme sua biometria ou senha do aparelho",
+        onSuccess: () -> Unit,
+        onError: (String) -> Unit
+    ) {
+        val executor = ContextCompat.getMainExecutor(activity)
+        val callback = object : BiometricPrompt.AuthenticationCallback() {
+            override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                super.onAuthenticationSucceeded(result)
+                onSuccess()
+            }
+
+            override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                super.onAuthenticationError(errorCode, errString)
+                if (errorCode != BiometricPrompt.ERROR_USER_CANCELED &&
+                    errorCode != BiometricPrompt.ERROR_NEGATIVE_BUTTON &&
+                    errorCode != BiometricPrompt.ERROR_CANCELED
+                ) {
+                    onError(errString.toString())
+                }
+            }
+        }
+
+        val promptInfo = BiometricPrompt.PromptInfo.Builder()
+            .setTitle(title)
+            .setSubtitle(subtitle)
+            .setAllowedAuthenticators(ALLOWED_AUTHENTICATORS)
+            .build()
+
+        BiometricPrompt(activity, executor, callback).authenticate(promptInfo)
+    }
+}
+
+class MainActivity : FragmentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent {
             PlannerAppTheme {
-                PlannerMainScreen()
+                PlannerSecurityGate {
+                    PlannerMainScreen()
+                }
             }
         }
+    }
+}
+
+@Composable
+fun PlannerSecurityGate(content: @Composable () -> Unit) {
+    val context = LocalContext.current
+    val activity = context as? FragmentActivity
+    val storage = remember { PlannerStorage(context) }
+
+    var isLockEnabled by remember { mutableStateOf(storage.isBiometricLockEnabled()) }
+    var isUnlocked by remember { mutableStateOf(!storage.isBiometricLockEnabled()) }
+    var authErrorMessage by remember { mutableStateOf<String?>(null) }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, isLockEnabled) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP && isLockEnabled) {
+                isUnlocked = false
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    LaunchedEffect(isLockEnabled, isUnlocked) {
+        if (isLockEnabled && !isUnlocked && activity != null) {
+            if (BiometricLockHelper.canAuthenticate(context)) {
+                BiometricLockHelper.authenticate(
+                    activity = activity,
+                    onSuccess = {
+                        authErrorMessage = null
+                        isUnlocked = true
+                    },
+                    onError = { err ->
+                        authErrorMessage = err
+                    }
+                )
+            } else {
+                storage.setBiometricLockEnabled(false)
+                isLockEnabled = false
+                isUnlocked = true
+            }
+        }
+    }
+
+    if (isLockEnabled && !isUnlocked) {
+        Surface(
+            modifier = Modifier.fillMaxSize(),
+            color = BgCream
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(32.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(84.dp)
+                        .clip(CircleShape)
+                        .background(RoseLight)
+                        .border(2.dp, RosePrimary, CircleShape),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Fingerprint,
+                        contentDescription = "Bloqueio Biométrico",
+                        tint = RosePrimary,
+                        modifier = Modifier.size(46.dp)
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(20.dp))
+
+                Text(
+                    text = "Meu Planner Protegido",
+                    fontSize = 22.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = TextDark
+                )
+
+                Spacer(modifier = Modifier.height(8.dp))
+
+                Text(
+                    text = "Suas anotações, diário e ciclo menstrual estão protegidos por biometria.",
+                    fontSize = 14.sp,
+                    color = TextMuted,
+                    textAlign = TextAlign.Center
+                )
+
+                if (authErrorMessage != null) {
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Text(
+                        text = authErrorMessage!!,
+                        fontSize = 12.sp,
+                        color = PeriodCoral,
+                        textAlign = TextAlign.Center
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(28.dp))
+
+                Button(
+                    onClick = {
+                        if (activity != null) {
+                            BiometricLockHelper.authenticate(
+                                activity = activity,
+                                onSuccess = {
+                                    authErrorMessage = null
+                                    isUnlocked = true
+                                },
+                                onError = { err ->
+                                    authErrorMessage = err
+                                }
+                            )
+                        }
+                    },
+                    shape = RoundedCornerShape(16.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = RosePrimary),
+                    contentPadding = PaddingValues(horizontal = 24.dp, vertical = 14.dp)
+                ) {
+                    Icon(Icons.Rounded.LockOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "Desbloquear agora",
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+        }
+    } else {
+        content()
     }
 }
 
@@ -398,11 +600,11 @@ data class HabitItem(
 // ==================== REGISTRO DETALHADO DO CICLO MENSTRUAL ====================
 data class CycleDayLog(
     val isoDate: String,
-    val flowIntensity: String = "",        // "", "Leve", "Moderado", "Intenso", "Escape"
-    val cervicalMucus: String = "",        // "", "Seco", "Pegajoso", "Cremoso", "Clara de ovo", "Aquoso"
-    val pmsSymptoms: List<String> = emptyList(), // Cólica, Dor de cabeça, Inchaço, Irritabilidade, Sensibilidade nos seios, Fadiga, Acne, Desejo por doces
+    val flowIntensity: String = "",
+    val cervicalMucus: String = "",
+    val pmsSymptoms: List<String> = emptyList(),
     val hadSex: Boolean = false,
-    val usedCondom: Boolean? = null,       // null = não aplicável, true = com camisinha, false = sem camisinha
+    val usedCondom: Boolean? = null,
     val notes: String = ""
 ) {
     fun hasAnyDetail(): Boolean {
@@ -608,9 +810,57 @@ fun calculateAutomaticCycleLength(periodDays: List<String>, fallbackLength: Int 
     }
 }
 
-// ==================== PERSISTÊNCIA LOCAL + EXPORTAR/RESTAURAR BACKUP ====================
+// ==================== PERSISTÊNCIA LOCAL + REAGENDAMENTO + BACKUP ====================
 class PlannerStorage(private val context: Context) {
     private val prefs = context.getSharedPreferences("planner_digital_prefs", Context.MODE_PRIVATE)
+
+    fun isBiometricLockEnabled(): Boolean {
+        return prefs.getBoolean("biometric_lock_enabled", false)
+    }
+
+    fun setBiometricLockEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean("biometric_lock_enabled", enabled).apply()
+    }
+
+    fun rescheduleAllActiveReminders() {
+        val meds = loadMedications(emptyList())
+        meds.filter { it.isActive }.forEach { med ->
+            ReminderScheduler.scheduleDailyMedication(
+                context = context,
+                id = med.id,
+                title = med.name,
+                notes = med.dosageOrNote,
+                hour = med.hour,
+                minute = med.minute
+            )
+        }
+
+        val today = LocalDate.now()
+        prefs.all.keys
+            .filter { it.startsWith("daily_tasks_") }
+            .forEach { key ->
+                val datePart = key.removePrefix("daily_tasks_")
+                val taskDate = runCatching { LocalDate.parse(datePart) }.getOrNull() ?: return@forEach
+                if (!taskDate.isBefore(today)) {
+                    val tasks = loadCheckList(key, emptyList())
+                    tasks.filter { !it.isDone && it.reminderTime.contains(":") }.forEach { task ->
+                        val parts = task.reminderTime.split(":")
+                        val h = parts.getOrNull(0)?.toIntOrNull()
+                        val m = parts.getOrNull(1)?.toIntOrNull()
+                        if (h != null && m != null) {
+                            ReminderScheduler.scheduleOneTimeTask(
+                                context = context,
+                                id = task.id,
+                                title = task.text,
+                                date = taskDate,
+                                hour = h,
+                                minute = m
+                            )
+                        }
+                    }
+                }
+            }
+    }
 
     fun exportAllToJson(): String {
         val root = JSONObject()
@@ -656,8 +906,10 @@ class PlannerStorage(private val context: Context) {
             val root = JSONObject(rawJson)
             if (root.optString("app") != "MeuPlanner") return false
 
+            val keepLockSetting = isBiometricLockEnabled()
             val editor = prefs.edit()
             editor.clear()
+            editor.putBoolean("biometric_lock_enabled", keepLockSetting)
 
             val stringsObj = root.optJSONObject("strings")
             if (stringsObj != null) {
@@ -696,7 +948,11 @@ class PlannerStorage(private val context: Context) {
                 }
             }
 
-            editor.commit()
+            val saved = editor.commit()
+            if (saved) {
+                rescheduleAllActiveReminders()
+            }
+            saved
         } catch (_: Exception) {
             false
         }
@@ -1095,9 +1351,11 @@ class PlannerStorage(private val context: Context) {
 @Composable
 fun PlannerMainScreen() {
     val context = LocalContext.current
+    val activity = context as? FragmentActivity
     val storage = remember { PlannerStorage(context) }
 
     var showBackupDialog by remember { mutableStateOf(false) }
+    var isBiometricEnabled by remember { mutableStateOf(storage.isBiometricLockEnabled()) }
 
     val exportBackupLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/json")
@@ -1405,7 +1663,50 @@ fun PlannerMainScreen() {
                     selectedDate = LocalDate.now()
                     viewMode = PlannerViewMode.DIARIO
                 },
-                onOpenBackup = { showBackupDialog = true }
+                onOpenBackup = { showBackupDialog = true },
+                isBiometricEnabled = isBiometricEnabled,
+                onToggleBiometricLock = {
+                    if (!isBiometricEnabled) {
+                        if (!BiometricLockHelper.canAuthenticate(context)) {
+                            Toast.makeText(
+                                context,
+                                "Cadastre uma digital ou senha de tela nas configurações do celular primeiro.",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        } else if (activity != null) {
+                            BiometricLockHelper.authenticate(
+                                activity = activity,
+                                title = "Ativar bloqueio do Planner",
+                                subtitle = "Confirme sua biometria para proteger o aplicativo",
+                                onSuccess = {
+                                    storage.setBiometricLockEnabled(true)
+                                    isBiometricEnabled = true
+                                    Toast.makeText(context, "Bloqueio por biometria ativado!", Toast.LENGTH_SHORT).show()
+                                },
+                                onError = { err ->
+                                    Toast.makeText(context, err, Toast.LENGTH_SHORT).show()
+                                }
+                            )
+                        }
+                    } else {
+                        if (activity != null && BiometricLockHelper.canAuthenticate(context)) {
+                            BiometricLockHelper.authenticate(
+                                activity = activity,
+                                title = "Desativar bloqueio",
+                                subtitle = "Confirme sua biometria para remover a trava",
+                                onSuccess = {
+                                    storage.setBiometricLockEnabled(false)
+                                    isBiometricEnabled = false
+                                    Toast.makeText(context, "Bloqueio desativado.", Toast.LENGTH_SHORT).show()
+                                },
+                                onError = {}
+                            )
+                        } else {
+                            storage.setBiometricLockEnabled(false)
+                            isBiometricEnabled = false
+                        }
+                    }
+                }
             )
         }
     ) { innerPadding ->
@@ -1514,7 +1815,9 @@ fun PlannerHeader(
     viewMode: PlannerViewMode,
     onViewModeChange: (PlannerViewMode) -> Unit,
     onGoToToday: () -> Unit,
-    onOpenBackup: () -> Unit
+    onOpenBackup: () -> Unit,
+    isBiometricEnabled: Boolean,
+    onToggleBiometricLock: () -> Unit
 ) {
     val localePt = Locale("pt", "BR")
     val monthName = selectedDate.month.getDisplayName(TextStyle.FULL, localePt)
@@ -1551,14 +1854,16 @@ fun PlannerHeader(
                         } else {
                             "$monthName ${selectedDate.year}"
                         },
-                        fontSize = 21.sp,
+                        fontSize = 20.sp,
                         fontWeight = FontWeight.Bold,
-                        color = TextDark
+                        color = TextDark,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
 
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     if (!isToday || viewMode != PlannerViewMode.DIARIO) {
@@ -1566,43 +1871,59 @@ fun PlannerHeader(
                             onClick = onGoToToday,
                             shape = RoundedCornerShape(14.dp),
                             border = BorderStroke(1.dp, TodayAmber),
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                            contentPadding = PaddingValues(horizontal = 9.dp, vertical = 6.dp)
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.Today,
                                 contentDescription = "Voltar para Hoje",
                                 tint = TodayAmber,
-                                modifier = Modifier.size(16.dp)
+                                modifier = Modifier.size(15.dp)
                             )
-                            Spacer(modifier = Modifier.width(4.dp))
+                            Spacer(modifier = Modifier.width(3.dp))
                             Text(
                                 text = "Hoje",
-                                fontSize = 12.sp,
+                                fontSize = 11.sp,
                                 fontWeight = FontWeight.Bold,
                                 color = TodayAmber
                             )
                         }
                     }
 
-                    OutlinedButton(
-                        onClick = onOpenBackup,
-                        shape = RoundedCornerShape(14.dp),
-                        border = BorderStroke(1.dp, SandBeige),
-                        colors = ButtonDefaults.outlinedButtonColors(containerColor = BgCream),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                    Box(
+                        modifier = Modifier
+                            .size(36.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(if (isBiometricEnabled) RoseLight else BgCream)
+                            .border(
+                                1.dp,
+                                if (isBiometricEnabled) RosePrimary else SandBeige,
+                                RoundedCornerShape(12.dp)
+                            )
+                            .clickable { onToggleBiometricLock() },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = if (isBiometricEnabled) Icons.Rounded.Lock else Icons.Rounded.LockOpen,
+                            contentDescription = if (isBiometricEnabled) "Bloqueio ativado" else "Ativar bloqueio",
+                            tint = if (isBiometricEnabled) RosePrimary else TextMuted,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .size(36.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(BgCream)
+                            .border(1.dp, SandBeige, RoundedCornerShape(12.dp))
+                            .clickable { onOpenBackup() },
+                        contentAlignment = Alignment.Center
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.CloudSync,
                             contentDescription = "Backup e Restauração",
                             tint = RosePrimary,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text(
-                            text = "Backup",
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = TextDark
+                            modifier = Modifier.size(18.dp)
                         )
                     }
                 }
@@ -2255,7 +2576,6 @@ fun CycleDayDetailDialog(
                     .fillMaxWidth()
                     .padding(18.dp)
             ) {
-                // Cabeçalho do modal
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -3137,7 +3457,6 @@ fun MonthlyView(
                         }
                     }
 
-                    // Lista dos registros do ciclo neste mês
                     if (monthCycleLogs.isNotEmpty()) {
                         Spacer(modifier = Modifier.height(12.dp))
                         HorizontalDivider(color = SandBeige)
@@ -3188,7 +3507,6 @@ fun MonthlyView(
                                         )
                                     }
 
-                                    // Tags de fluxo, relação/camisinha e muco
                                     Row(
                                         modifier = Modifier
                                             .fillMaxWidth()
@@ -3828,7 +4146,6 @@ fun SingleDayUnifiedScrollPage(
     var newHabitName by remember { mutableStateOf("") }
     var habitConsistencyMode by remember { mutableStateOf(HabitConsistencyMode.SEMANAL) }
 
-    // Estados do Diário Rico (Texto formatado, cores, fotos, edição)
     val moods = listOf(
         "🌸" to "Tranquila",
         "✨" to "Inspirada",
@@ -6902,30 +7219,21 @@ fun SectionBanner(title: String, subtitle: String, accentColor: Color) {
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(16.dp))
-            .background(accentColor.copy(alpha = 0.12f))
+            .background(accentColor.copy(alpha = 0.13f))
             .padding(horizontal = 14.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Box(
             modifier = Modifier
                 .width(4.dp)
-                .height(32.dp)
-                .clip(RoundedCornerShape(4.dp))
+                .height(30.dp)
+                .clip(CircleShape)
                 .background(accentColor)
         )
         Spacer(modifier = Modifier.width(12.dp))
         Column {
-            Text(
-                text = title,
-                fontSize = 15.sp,
-                fontWeight = FontWeight.Bold,
-                color = TextDark
-            )
-            Text(
-                text = subtitle,
-                fontSize = 12.sp,
-                color = TextMuted
-            )
+            Text(text = title, fontWeight = FontWeight.Bold, fontSize = 15.sp, color = TextDark)
+            Text(text = subtitle, fontSize = 12.sp, color = TextMuted)
         }
     }
 }
