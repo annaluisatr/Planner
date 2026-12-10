@@ -13,8 +13,6 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
-import androidx.compose.foundation.lazy.grid.GridCells
-import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
@@ -62,6 +60,9 @@ val FertileSoftBg = Color(0xFFE5F2E7)
 val SageAccent = Color(0xFF8FA893)
 val SageLight = Color(0xFFE9F0EA)
 val SandBeige = Color(0xFFEFE9E4)
+val MoodLilac = Color(0xFFB8869B)
+val GoldWarm = Color(0xFFC99E76)
+val SlateBlue = Color(0xFF8A9AB8)
 val TextDark = Color(0xFF3E3636)
 val TextMuted = Color(0xFF8C7F7F)
 
@@ -125,14 +126,14 @@ enum class PlannerSection(
         "Rotina da Casa",
         "Cuidados, limpeza e organização do lar",
         Icons.Rounded.Home,
-        Color(0xFFC99E76)
+        GoldWarm
     ),
     TRABALHO(
         "Trabalho",
         "Tarefas do Trabalho",
         "Foco, reuniões e entregas profissionais",
         Icons.Rounded.WorkOutline,
-        Color(0xFF8A9AB8)
+        SlateBlue
     ),
     COMPRAS(
         "Compras",
@@ -146,7 +147,7 @@ enum class PlannerSection(
         "Diário de Sentimentos",
         "Um espaço seguro para acolher suas emoções",
         Icons.Rounded.FavoriteBorder,
-        Color(0xFFB8869B)
+        MoodLilac
     ),
     NOTAS(
         "Notas",
@@ -185,6 +186,27 @@ data class NoteItem(
     val content: String,
     val date: String,
     val category: String = "Geral"
+)
+
+data class FixedBillItem(
+    val id: Long = System.nanoTime(),
+    val title: String,
+    val amount: Double = 0.0,
+    val dueDay: String = "",
+    val isPaid: Boolean = false
+)
+
+data class ImportantDateItem(
+    val id: Long = System.nanoTime(),
+    val monthValue: Int,
+    val day: Int,
+    val title: String,
+    val category: String = "Aniversário"
+)
+
+data class MonthlyMemoryItem(
+    val monthValue: Int,
+    val highlight: String
 )
 
 // ==================== PERSISTÊNCIA LOCAL ====================
@@ -236,6 +258,121 @@ class PlannerStorage(context: Context) {
             }
         } catch (_: Exception) {
             defaultItems
+        }
+    }
+
+    fun hasDailyTasksForDate(date: LocalDate): Boolean {
+        val raw = prefs.getString("daily_tasks_$date", null) ?: return false
+        return try {
+            JSONArray(raw).length() > 0
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun countTasksInMonth(yearMonth: YearMonth): Int {
+        var total = 0
+        for (day in 1..yearMonth.lengthOfMonth()) {
+            val date = yearMonth.atDay(day)
+            val raw = prefs.getString("daily_tasks_$date", null) ?: continue
+            total += runCatching { JSONArray(raw).length() }.getOrDefault(0)
+        }
+        return total
+    }
+
+    fun saveBills(key: String, list: List<FixedBillItem>) {
+        val array = JSONArray()
+        list.forEach { bill ->
+            val obj = JSONObject().apply {
+                put("id", bill.id)
+                put("title", bill.title)
+                put("amount", bill.amount)
+                put("dueDay", bill.dueDay)
+                put("isPaid", bill.isPaid)
+            }
+            array.put(obj)
+        }
+        prefs.edit().putString(key, array.toString()).apply()
+    }
+
+    fun loadBills(key: String, defaultItems: List<FixedBillItem>): List<FixedBillItem> {
+        val raw = prefs.getString(key, null) ?: return defaultItems
+        return try {
+            val array = JSONArray(raw)
+            List(array.length()) { i ->
+                val obj = array.getJSONObject(i)
+                FixedBillItem(
+                    id = obj.optLong("id", System.nanoTime() + i),
+                    title = obj.getString("title"),
+                    amount = obj.optDouble("amount", 0.0),
+                    dueDay = obj.optString("dueDay", ""),
+                    isPaid = obj.optBoolean("isPaid", false)
+                )
+            }
+        } catch (_: Exception) {
+            defaultItems
+        }
+    }
+
+    fun saveImportantDates(list: List<ImportantDateItem>) {
+        val array = JSONArray()
+        list.forEach { item ->
+            val obj = JSONObject().apply {
+                put("id", item.id)
+                put("monthValue", item.monthValue)
+                put("day", item.day)
+                put("title", item.title)
+                put("category", item.category)
+            }
+            array.put(obj)
+        }
+        prefs.edit().putString("annual_important_dates", array.toString()).apply()
+    }
+
+    fun loadImportantDates(defaultItems: List<ImportantDateItem>): List<ImportantDateItem> {
+        val raw = prefs.getString("annual_important_dates", null) ?: return defaultItems
+        return try {
+            val array = JSONArray(raw)
+            List(array.length()) { i ->
+                val obj = array.getJSONObject(i)
+                ImportantDateItem(
+                    id = obj.optLong("id", System.nanoTime() + i),
+                    monthValue = obj.getInt("monthValue"),
+                    day = obj.getInt("day"),
+                    title = obj.getString("title"),
+                    category = obj.optString("category", "Aniversário")
+                )
+            }
+        } catch (_: Exception) {
+            defaultItems
+        }
+    }
+
+    fun saveMemories(year: Int, list: List<MonthlyMemoryItem>) {
+        val array = JSONArray()
+        list.forEach { item ->
+            val obj = JSONObject().apply {
+                put("monthValue", item.monthValue)
+                put("highlight", item.highlight)
+            }
+            array.put(obj)
+        }
+        prefs.edit().putString("annual_memories_$year", array.toString()).apply()
+    }
+
+    fun loadMemories(year: Int): List<MonthlyMemoryItem> {
+        val raw = prefs.getString("annual_memories_$year", null) ?: return emptyList()
+        return try {
+            val array = JSONArray(raw)
+            List(array.length()) { i ->
+                val obj = array.getJSONObject(i)
+                MonthlyMemoryItem(
+                    monthValue = obj.getInt("monthValue"),
+                    highlight = obj.getString("highlight")
+                )
+            }
+        } catch (_: Exception) {
+            emptyList()
         }
     }
 
@@ -492,6 +629,18 @@ fun PlannerMainScreen() {
     }
     var cycleLength by remember { mutableIntStateOf(storage.loadCycleLength()) }
 
+    val importantDates = remember {
+        mutableStateListOf<ImportantDateItem>().apply {
+            addAll(
+                storage.loadImportantDates(
+                    listOf(
+                        ImportantDateItem(monthValue = 8, day = 26, title = "Aniversário do Henrique", category = "Família")
+                    )
+                )
+            )
+        }
+    }
+
     Scaffold(
         containerColor = BgCream,
         topBar = {
@@ -516,10 +665,18 @@ fun PlannerMainScreen() {
                 PlannerViewMode.ANUAL -> {
                     AnnualView(
                         selectedDate = selectedDate,
+                        onYearChange = { newYear ->
+                            selectedDate = selectedDate.withYear(newYear)
+                        },
                         onMonthSelected = { month ->
                             selectedDate = selectedDate.withMonth(month.value).withDayOfMonth(1)
                             viewMode = PlannerViewMode.MENSAL
-                        }
+                        },
+                        storage = storage,
+                        periodDays = periodDays,
+                        cycleLength = cycleLength,
+                        importantDates = importantDates,
+                        onSaveImportantDates = { storage.saveImportantDates(importantDates) }
                     )
                 }
 
@@ -531,6 +688,9 @@ fun PlannerMainScreen() {
                             viewMode = PlannerViewMode.DIARIO
                         },
                         onMonthChange = { newDate -> selectedDate = newDate },
+                        storage = storage,
+                        habits = habits,
+                        moodEntries = moodEntries,
                         periodDays = periodDays,
                         onTogglePeriodDay = { date ->
                             val iso = date.toString()
@@ -621,7 +781,11 @@ fun PlannerHeader(
                         letterSpacing = 1.sp
                     )
                     Text(
-                        text = "$monthName ${selectedDate.year}",
+                        text = if (viewMode == PlannerViewMode.ANUAL) {
+                            "Planejamento ${selectedDate.year}"
+                        } else {
+                            "$monthName ${selectedDate.year}"
+                        },
                         fontSize = 21.sp,
                         fontWeight = FontWeight.Bold,
                         color = TextDark
@@ -695,83 +859,695 @@ fun PlannerHeader(
     }
 }
 
-// ==================== VISÃO ANUAL ====================
+// ==================== VISÃO ANUAL COMPLETA ====================
 @Composable
 fun AnnualView(
     selectedDate: LocalDate,
-    onMonthSelected: (Month) -> Unit
+    onYearChange: (Int) -> Unit,
+    onMonthSelected: (Month) -> Unit,
+    storage: PlannerStorage,
+    periodDays: List<String>,
+    cycleLength: Int,
+    importantDates: MutableList<ImportantDateItem>,
+    onSaveImportantDates: () -> Unit
 ) {
+    val year = selectedDate.year
     val localePt = Locale("pt", "BR")
-    Column(modifier = Modifier.padding(16.dp)) {
-        Text(
-            text = "Visão Geral de ${selectedDate.year}",
-            fontSize = 16.sp,
-            fontWeight = FontWeight.SemiBold,
-            color = TextDark,
-            modifier = Modifier.padding(bottom = 12.dp, start = 4.dp)
-        )
-        LazyVerticalGrid(
-            columns = GridCells.Fixed(3),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-            horizontalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            items(Month.entries.size) { index ->
-                val month = Month.entries[index]
-                val isCurrentMonth = month == selectedDate.month
-                val monthLabel = month.getDisplayName(TextStyle.FULL, localePt)
-                    .replaceFirstChar { it.uppercase() }
 
-                Card(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(105.dp)
-                        .clickable { onMonthSelected(month) },
-                    shape = RoundedCornerShape(18.dp),
-                    colors = CardDefaults.cardColors(
-                        containerColor = if (isCurrentMonth) RoseLight else CardWhite
-                    ),
-                    border = BorderStroke(
-                        1.dp,
-                        if (isCurrentMonth) RosePrimary else SandBeige
+    // Metas anuais por área da vida
+    val annualGoalsKey = "annual_goals_$year"
+    val annualGoals = remember(year) {
+        mutableStateListOf<CheckItem>().apply {
+            addAll(
+                storage.loadCheckList(
+                    annualGoalsKey,
+                    listOf(
+                        CheckItem(text = "Manter rotina consistente de exercícios", tag = "Saúde & Bem-Estar"),
+                        CheckItem(text = "Organizar projetos da casa", tag = "Casa")
                     )
+                )
+            )
+        }
+    }
+    val lifeAreas = listOf("Pessoal", "Saúde & Bem-Estar", "Casa", "Trabalho", "Finanças")
+    var newGoalText by remember { mutableStateOf("") }
+    var selectedLifeArea by remember { mutableStateOf(lifeAreas.first()) }
+    var filterLifeArea by remember { mutableStateOf("Todas") }
+
+    // Datas importantes & aniversários
+    var newDateTitle by remember { mutableStateOf("") }
+    var newDateDay by remember { mutableStateOf("") }
+    var newDateMonth by remember { mutableIntStateOf(selectedDate.monthValue) }
+    var newDateCategory by remember { mutableStateOf("Aniversário") }
+
+    // Memórias do ano (1 destaque por mês)
+    val memories = remember(year) {
+        mutableStateListOf<MonthlyMemoryItem>().apply {
+            addAll(storage.loadMemories(year))
+        }
+    }
+    var editingMemoryMonth by remember { mutableStateOf<Month?>(null) }
+    var editingMemoryText by remember { mutableStateOf("") }
+
+    if (editingMemoryMonth != null) {
+        val m = editingMemoryMonth!!
+        val mName = m.getDisplayName(TextStyle.FULL, localePt).replaceFirstChar { it.uppercase() }
+        AlertDialog(
+            onDismissRequest = { editingMemoryMonth = null },
+            containerColor = CardWhite,
+            title = {
+                Text(
+                    text = "Destaque de $mName $year",
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 16.sp,
+                    color = TextDark
+                )
+            },
+            text = {
+                OutlinedTextField(
+                    value = editingMemoryText,
+                    onValueChange = { editingMemoryText = it },
+                    placeholder = { Text("Melhor momento, conquista ou lembrança...", fontSize = 13.sp) },
+                    minLines = 2,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = RosePrimary,
+                        unfocusedBorderColor = SandBeige
+                    )
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        memories.removeAll { it.monthValue == m.value }
+                        if (editingMemoryText.isNotBlank()) {
+                            memories.add(MonthlyMemoryItem(m.value, editingMemoryText.trim()))
+                        }
+                        storage.saveMemories(year, memories)
+                        editingMemoryMonth = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = RosePrimary),
+                    shape = RoundedCornerShape(10.dp)
                 ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(12.dp),
-                        verticalArrangement = Arrangement.SpaceBetween
+                    Text("Salvar")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { editingMemoryMonth = null }) {
+                    Text("Cancelar", color = TextMuted)
+                }
+            }
+        )
+    }
+
+    // Cálculo anual real de ciclos menstruais
+    val parsedYearPeriodDates = remember(periodDays.toList(), year) {
+        periodDays.mapNotNull { runCatching { LocalDate.parse(it) }.getOrNull() }
+            .filter { it.year == year }
+            .sorted()
+    }
+    val cycleStartsInYear = remember(parsedYearPeriodDates) {
+        parsedYearPeriodDates.filter { d -> !parsedYearPeriodDates.contains(d.minusDays(1)) }
+    }
+    val averageRealCycle = remember(cycleStartsInYear, cycleLength) {
+        if (cycleStartsInYear.size < 2) cycleLength
+        else {
+            val diffs = cycleStartsInYear.zipWithNext { a, b -> ChronoUnit.DAYS.between(a, b).toInt() }
+                .filter { it in 18..50 }
+            if (diffs.isEmpty()) cycleLength else diffs.average().toInt()
+        }
+    }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        // 1. Navegação de Ano + Grade de 12 Meses com indicadores
+        item {
+            Card(
+                shape = RoundedCornerShape(22.dp),
+                colors = CardDefaults.cardColors(containerColor = CardWhite),
+                border = BorderStroke(1.dp, SandBeige)
+            ) {
+                Column(modifier = Modifier.padding(14.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = String.format("%02d", month.value),
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = RosePrimary
-                            )
-                            if (isCurrentMonth) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Favorite,
-                                    contentDescription = null,
-                                    tint = RosePrimary,
-                                    modifier = Modifier.size(14.dp)
-                                )
-                            }
+                        IconButton(onClick = { onYearChange(year - 1) }) {
+                            Icon(Icons.Rounded.ChevronLeft, contentDescription = "Ano anterior", tint = RosePrimary)
                         }
                         Text(
-                            text = monthLabel,
+                            text = "Calendário Anual • $year",
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = TextDark
+                        )
+                        IconButton(onClick = { onYearChange(year + 1) }) {
+                            Icon(Icons.Rounded.ChevronRight, contentDescription = "Próximo ano", tint = RosePrimary)
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    val monthRows = Month.entries.chunked(3)
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        monthRows.forEach { rowMonths ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                rowMonths.forEach { month ->
+                                    val ym = YearMonth.of(year, month)
+                                    val isCurrentMonth = month == selectedDate.month && year == LocalDate.now().year
+                                    val monthLabel = month.getDisplayName(TextStyle.FULL, localePt)
+                                        .replaceFirstChar { it.uppercase() }
+                                    val taskCount = remember(year, month) { storage.countTasksInMonth(ym) }
+                                    val hasMemory = memories.any { it.monthValue == month.value }
+                                    val datesInMonthCount = importantDates.count { it.monthValue == month.value }
+
+                                    Card(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(96.dp)
+                                            .clickable { onMonthSelected(month) },
+                                        shape = RoundedCornerShape(16.dp),
+                                        colors = CardDefaults.cardColors(
+                                            containerColor = if (isCurrentMonth) RoseLight else BgCream
+                                        ),
+                                        border = BorderStroke(
+                                            1.dp,
+                                            if (isCurrentMonth) RosePrimary else SandBeige
+                                        )
+                                    ) {
+                                        Column(
+                                            modifier = Modifier
+                                                .fillMaxSize()
+                                                .padding(10.dp),
+                                            verticalArrangement = Arrangement.SpaceBetween
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Text(
+                                                    text = String.format("%02d", month.value),
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = RosePrimary
+                                                )
+                                                Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                                                    if (hasMemory) {
+                                                        Icon(
+                                                            imageVector = Icons.Rounded.Star,
+                                                            contentDescription = null,
+                                                            tint = GoldWarm,
+                                                            modifier = Modifier.size(12.dp)
+                                                        )
+                                                    }
+                                                    if (datesInMonthCount > 0) {
+                                                        Icon(
+                                                            imageVector = Icons.Rounded.Cake,
+                                                            contentDescription = null,
+                                                            tint = PeriodCoral,
+                                                            modifier = Modifier.size(12.dp)
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                            Text(
+                                                text = monthLabel,
+                                                fontSize = 13.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = TextDark,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Text(
+                                                text = if (taskCount > 0) "$taskCount tarefas" else "${ym.lengthOfMonth()} dias",
+                                                fontSize = 10.sp,
+                                                color = if (taskCount > 0) RosePrimary else TextMuted,
+                                                fontWeight = if (taskCount > 0) FontWeight.SemiBold else FontWeight.Normal
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Resumo Anual de Ciclos & Saúde
+        item {
+            Card(
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(containerColor = CardWhite),
+                border = BorderStroke(1.dp, SandBeige)
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clip(CircleShape)
+                                .background(PeriodSoftBg),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Favorite,
+                                contentDescription = null,
+                                tint = PeriodCoral,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Column {
+                            Text(
+                                text = "Saúde & Ciclos em $year",
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = TextDark
+                            )
+                            Text(
+                                text = "Histórico consolidado do seu calendário menstrual",
+                                fontSize = 11.sp,
+                                color = TextMuted
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        StatMiniBox(
+                            modifier = Modifier.weight(1f),
+                            value = "${cycleStartsInYear.size}",
+                            label = "Ciclos no ano",
+                            bgColor = PeriodSoftBg,
+                            accentColor = PeriodCoral
+                        )
+                        StatMiniBox(
+                            modifier = Modifier.weight(1f),
+                            value = "$averageRealCycle d",
+                            label = "Média real",
+                            bgColor = RoseLight,
+                            accentColor = RosePrimary
+                        )
+                        StatMiniBox(
+                            modifier = Modifier.weight(1f),
+                            value = "${parsedYearPeriodDates.size} d",
+                            label = "Dias marcados",
+                            bgColor = FertileSoftBg,
+                            accentColor = FertileSage
+                        )
+                    }
+                }
+            }
+        }
+
+        // 3. Metas Anuais por Área da Vida
+        item {
+            Card(
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(containerColor = CardWhite),
+                border = BorderStroke(1.dp, SandBeige)
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Rounded.Flag, contentDescription = null, tint = RosePrimary, modifier = Modifier.size(20.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "Metas Anuais por Área da Vida",
                             fontSize = 15.sp,
                             fontWeight = FontWeight.Bold,
                             color = TextDark
                         )
-                        Text(
-                            text = "${YearMonth.of(selectedDate.year, month).lengthOfMonth()} dias",
-                            fontSize = 11.sp,
-                            color = TextMuted
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedTextField(
+                            value = newGoalText,
+                            onValueChange = { newGoalText = it },
+                            placeholder = { Text("Nova meta para $year...", fontSize = 13.sp) },
+                            modifier = Modifier.weight(1f),
+                            singleLine = true,
+                            shape = RoundedCornerShape(12.dp),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedContainerColor = BgCream,
+                                unfocusedContainerColor = BgCream,
+                                focusedBorderColor = RosePrimary,
+                                unfocusedBorderColor = SandBeige
+                            )
                         )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        FilledIconButton(
+                            onClick = {
+                                if (newGoalText.isNotBlank()) {
+                                    annualGoals.add(0, CheckItem(text = newGoalText.trim(), tag = selectedLifeArea))
+                                    newGoalText = ""
+                                    storage.saveCheckList(annualGoalsKey, annualGoals)
+                                }
+                            },
+                            modifier = Modifier.size(48.dp),
+                            shape = RoundedCornerShape(12.dp),
+                            colors = IconButtonDefaults.filledIconButtonColors(containerColor = RosePrimary)
+                        ) {
+                            Icon(Icons.Rounded.Add, contentDescription = "Adicionar meta", tint = Color.White)
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        lifeAreas.forEach { area ->
+                            val isSelected = selectedLifeArea == area
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(if (isSelected) RosePrimary else BgCream)
+                                    .clickable { selectedLifeArea = area }
+                                    .padding(horizontal = 10.dp, vertical = 5.dp)
+                            ) {
+                                Text(
+                                    text = area,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (isSelected) Color.White else TextDark
+                                )
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    // Filtro de visualização das metas
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        (listOf("Todas") + lifeAreas).forEach { area ->
+                            FilterChip(
+                                selected = filterLifeArea == area,
+                                onClick = { filterLifeArea = area },
+                                label = { Text(area, fontSize = 11.sp) },
+                                shape = RoundedCornerShape(10.dp)
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(6.dp))
+
+                    val visibleGoals = if (filterLifeArea == "Todas") annualGoals.toList()
+                    else annualGoals.filter { it.tag == filterLifeArea }
+
+                    visibleGoals.forEach { goal ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Checkbox(
+                                checked = goal.isDone,
+                                onCheckedChange = { checked ->
+                                    val idx = annualGoals.indexOf(goal)
+                                    if (idx >= 0) {
+                                        annualGoals[idx] = goal.copy(isDone = checked)
+                                        storage.saveCheckList(annualGoalsKey, annualGoals)
+                                    }
+                                },
+                                colors = CheckboxDefaults.colors(checkedColor = RosePrimary)
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = goal.text,
+                                    fontSize = 13.sp,
+                                    color = if (goal.isDone) TextMuted else TextDark,
+                                    textDecoration = if (goal.isDone) TextDecoration.LineThrough else TextDecoration.None
+                                )
+                                Text(
+                                    text = goal.tag,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = RosePrimary
+                                )
+                            }
+                            IconButton(
+                                onClick = {
+                                    annualGoals.remove(goal)
+                                    storage.saveCheckList(annualGoalsKey, annualGoals)
+                                },
+                                modifier = Modifier.size(26.dp)
+                            ) {
+                                Icon(Icons.Rounded.Close, contentDescription = "Remover", tint = TextMuted, modifier = Modifier.size(16.dp))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Datas Importantes & Aniversários
+        item {
+            Card(
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(containerColor = CardWhite),
+                border = BorderStroke(1.dp, SandBeige)
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Rounded.Cake, contentDescription = null, tint = PeriodCoral, modifier = Modifier.size(20.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "Datas Importantes & Aniversários",
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = TextDark
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedTextField(
+                            value = newDateDay,
+                            onValueChange = { if (it.length <= 2) newDateDay = it.filter { c -> c.isDigit() } },
+                            placeholder = { Text("Dia", fontSize = 12.sp) },
+                            modifier = Modifier.width(64.dp),
+                            singleLine = true,
+                            shape = RoundedCornerShape(12.dp)
+                        )
+                        OutlinedTextField(
+                            value = newDateTitle,
+                            onValueChange = { newDateTitle = it },
+                            placeholder = { Text("Ex: Aniversário, Consulta...", fontSize = 13.sp) },
+                            modifier = Modifier.weight(1f),
+                            singleLine = true,
+                            shape = RoundedCornerShape(12.dp)
+                        )
+                        FilledIconButton(
+                            onClick = {
+                                val d = newDateDay.toIntOrNull()?.coerceIn(1, 31)
+                                if (d != null && newDateTitle.isNotBlank()) {
+                                    importantDates.add(
+                                        ImportantDateItem(
+                                            monthValue = newDateMonth,
+                                            day = d,
+                                            title = newDateTitle.trim(),
+                                            category = newDateCategory
+                                        )
+                                    )
+                                    importantDates.sortWith(compareBy({ it.monthValue }, { it.day }))
+                                    onSaveImportantDates()
+                                    newDateDay = ""
+                                    newDateTitle = ""
+                                }
+                            },
+                            modifier = Modifier.size(48.dp),
+                            shape = RoundedCornerShape(12.dp),
+                            colors = IconButtonDefaults.filledIconButtonColors(containerColor = PeriodCoral)
+                        ) {
+                            Icon(Icons.Rounded.Add, contentDescription = "Adicionar data", tint = Color.White)
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    // Seletor rápido de mês para a data importante
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Month.entries.forEach { m ->
+                            val isSel = newDateMonth == m.value
+                            val shortM = m.getDisplayName(TextStyle.SHORT, localePt)
+                                .replace(".", "")
+                                .replaceFirstChar { it.uppercase() }
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(if (isSel) PeriodCoral else BgCream)
+                                    .clickable { newDateMonth = m.value }
+                                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                            ) {
+                                Text(
+                                    text = shortM,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (isSel) Color.White else TextDark
+                                )
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    importantDates.forEach { item ->
+                        val mShort = Month.of(item.monthValue).getDisplayName(TextStyle.SHORT, localePt)
+                            .replace(".", "")
+                            .replaceFirstChar { it.uppercase() }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 4.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(BgCream)
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(PeriodSoftBg)
+                                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                                ) {
+                                    Text(
+                                        text = "${String.format("%02d", item.day)}/$mShort",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = PeriodCoral
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(10.dp))
+                                Text(
+                                    text = item.title,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = TextDark
+                                )
+                            }
+                            IconButton(
+                                onClick = {
+                                    importantDates.remove(item)
+                                    onSaveImportantDates()
+                                },
+                                modifier = Modifier.size(24.dp)
+                            ) {
+                                Icon(Icons.Rounded.Close, contentDescription = "Excluir", tint = TextMuted, modifier = Modifier.size(16.dp))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 5. Linha do Tempo de Memórias / Melhores Momentos do Ano
+        item {
+            Card(
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(containerColor = CardWhite),
+                border = BorderStroke(1.dp, SandBeige)
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Rounded.AutoAwesome, contentDescription = null, tint = GoldWarm, modifier = Modifier.size(20.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Column {
+                            Text(
+                                text = "Memórias & Destaques de $year",
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = TextDark
+                            )
+                            Text(
+                                text = "Toque em um mês para registrar seu melhor momento",
+                                fontSize = 11.sp,
+                                color = TextMuted
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    Month.entries.forEach { month ->
+                        val mLabel = month.getDisplayName(TextStyle.FULL, localePt)
+                            .replaceFirstChar { it.uppercase() }
+                        val savedHighlight = memories.find { it.monthValue == month.value }?.highlight.orEmpty()
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 3.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(if (savedHighlight.isNotEmpty()) RoseLight.copy(alpha = 0.55f) else BgCream)
+                                .clickable {
+                                    editingMemoryMonth = month
+                                    editingMemoryText = savedHighlight
+                                }
+                                .padding(horizontal = 12.dp, vertical = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = mLabel,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = RosePrimary,
+                                modifier = Modifier.width(86.dp)
+                            )
+                            Text(
+                                text = savedHighlight.ifEmpty { "Adicionar destaque do mês..." },
+                                fontSize = 12.sp,
+                                color = if (savedHighlight.isNotEmpty()) TextDark else TextMuted,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Icon(
+                                imageVector = Icons.Rounded.Edit,
+                                contentDescription = "Editar",
+                                tint = TextMuted,
+                                modifier = Modifier.size(14.dp)
+                            )
+                        }
                     }
                 }
             }
@@ -779,12 +1555,44 @@ fun AnnualView(
     }
 }
 
-// ==================== VISÃO MENSAL + CALENDÁRIO MENSTRUAL ====================
+@Composable
+fun StatMiniBox(
+    modifier: Modifier = Modifier,
+    value: String,
+    label: String,
+    bgColor: Color,
+    accentColor: Color
+) {
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(14.dp))
+            .background(bgColor)
+            .padding(vertical = 10.dp, horizontal = 8.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Text(
+            text = value,
+            fontSize = 16.sp,
+            fontWeight = FontWeight.Bold,
+            color = accentColor
+        )
+        Text(
+            text = label,
+            fontSize = 11.sp,
+            color = TextDark
+        )
+    }
+}
+
+// ==================== VISÃO MENSAL COMPLETA ====================
 @Composable
 fun MonthlyView(
     selectedDate: LocalDate,
     onDateSelected: (LocalDate) -> Unit,
     onMonthChange: (LocalDate) -> Unit,
+    storage: PlannerStorage,
+    habits: List<HabitItem>,
+    moodEntries: List<MoodEntry>,
     periodDays: List<String>,
     onTogglePeriodDay: (LocalDate) -> Unit,
     cycleLength: Int,
@@ -794,17 +1602,54 @@ fun MonthlyView(
     val daysInMonth = yearMonth.lengthOfMonth()
     val firstDayOfWeek = yearMonth.atDay(1).dayOfWeek.value % 7
     val weekDays = listOf("Dom", "Seg", "Ter", "Qua", "Qui", "Sex", "Sáb")
+    val monthPrefix = yearMonth.toString()
+
+    val localePt = Locale("pt", "BR")
+    val monthName = selectedDate.month.getDisplayName(TextStyle.FULL, localePt)
+        .replaceFirstChar { it.uppercase() }
 
     var menstrualEditMode by remember { mutableStateOf(false) }
 
+    // Metas do mês
+    val monthlyGoalsKey = "monthly_goals_$monthPrefix"
+    val monthlyGoals = remember(monthPrefix) {
+        mutableStateListOf<CheckItem>().apply {
+            addAll(
+                storage.loadCheckList(
+                    monthlyGoalsKey,
+                    listOf(CheckItem(text = "Revisar organização geral do mês"))
+                )
+            )
+        }
+    }
+    var newMonthlyGoal by remember { mutableStateOf("") }
+
+    // Controle financeiro simplificado / contas fixas do mês
+    val monthlyBillsKey = "monthly_bills_$monthPrefix"
+    val monthlyBills = remember(monthPrefix) {
+        mutableStateListOf<FixedBillItem>().apply {
+            addAll(
+                storage.loadBills(
+                    monthlyBillsKey,
+                    listOf(
+                        FixedBillItem(title = "Internet / Celular", amount = 120.0, dueDay = "10"),
+                        FixedBillItem(title = "Energia elétrica", amount = 180.0, dueDay = "15")
+                    )
+                )
+            )
+        }
+    }
+    var newBillTitle by remember { mutableStateOf("") }
+    var newBillAmount by remember { mutableStateOf("") }
+    var newBillDue by remember { mutableStateOf("") }
+
+    // Dados do ciclo menstrual
     val parsedPeriodDates = remember(periodDays.toList()) {
         periodDays.mapNotNull { runCatching { LocalDate.parse(it) }.getOrNull() }.sorted()
     }
-
     val lastCycleStart = remember(parsedPeriodDates) {
         parsedPeriodDates.lastOrNull { d -> !parsedPeriodDates.contains(d.minusDays(1)) }
     }
-
     val predictedPeriodDates = remember(lastCycleStart, cycleLength) {
         if (lastCycleStart == null) emptySet()
         else {
@@ -812,13 +1657,22 @@ fun MonthlyView(
             (0L..4L).map { nextStart.plusDays(it) }.toSet()
         }
     }
-
     val predictedFertileDates = remember(lastCycleStart, cycleLength) {
         if (lastCycleStart == null) emptySet()
         else {
             val ovulationDay = lastCycleStart.plusDays((cycleLength - 14).toLong())
             (-3L..1L).map { ovulationDay.plusDays(it) }.toSet()
         }
+    }
+
+    // Mapa de humor do mês
+    val monthMoods = remember(moodEntries.toList(), monthPrefix) {
+        moodEntries.filter { it.isoDate.startsWith(monthPrefix) }
+    }
+    val moodSummary = remember(monthMoods) {
+        monthMoods.groupBy { it.moodEmoji to it.moodLabel }
+            .map { (k, v) -> Triple(k.first, k.second, v.size) }
+            .sortedByDescending { it.third }
     }
 
     LazyColumn(
@@ -847,6 +1701,7 @@ fun MonthlyView(
             }
         }
 
+        // 1. Calendário mensal com pontos indicadores de atividade diária
         item {
             Card(
                 shape = RoundedCornerShape(22.dp),
@@ -875,18 +1730,24 @@ fun MonthlyView(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(vertical = 4.dp)
+                                .padding(vertical = 3.dp)
                         ) {
                             for (col in 0 until 7) {
                                 val cellIndex = row * 7 + col
                                 val dayNumber = cellIndex - firstDayOfWeek + 1
                                 if (dayNumber in 1..daysInMonth) {
                                     val cellDate = yearMonth.atDay(dayNumber)
+                                    val cellIso = cellDate.toString()
                                     val isPeriod = parsedPeriodDates.contains(cellDate)
                                     val isPredictedPeriod = !isPeriod && predictedPeriodDates.contains(cellDate)
                                     val isFertile = !isPeriod && !isPredictedPeriod && predictedFertileDates.contains(cellDate)
                                     val isSelected = cellDate == selectedDate
                                     val isToday = cellDate == LocalDate.now()
+
+                                    // Indicadores de atividade no dia
+                                    val hasTasks = remember(cellDate) { storage.hasDailyTasksForDate(cellDate) }
+                                    val hasMood = monthMoods.any { it.isoDate == cellIso }
+                                    val hasHabit = habits.any { it.completedDates.contains(cellIso) }
 
                                     Box(
                                         modifier = Modifier
@@ -931,13 +1792,36 @@ fun MonthlyView(
                                                     else -> TextDark
                                                 }
                                             )
-                                            if (isPeriod) {
-                                                Box(
-                                                    modifier = Modifier
-                                                        .size(4.dp)
-                                                        .clip(CircleShape)
-                                                        .background(Color.White)
-                                                )
+                                            if (hasTasks || hasMood || hasHabit) {
+                                                Row(
+                                                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                                    modifier = Modifier.padding(top = 1.dp)
+                                                ) {
+                                                    if (hasTasks) {
+                                                        Box(
+                                                            modifier = Modifier
+                                                                .size(4.dp)
+                                                                .clip(CircleShape)
+                                                                .background(if (isPeriod || (isSelected && !menstrualEditMode)) Color.White else RosePrimary)
+                                                        )
+                                                    }
+                                                    if (hasHabit) {
+                                                        Box(
+                                                            modifier = Modifier
+                                                                .size(4.dp)
+                                                                .clip(CircleShape)
+                                                                .background(if (isPeriod || (isSelected && !menstrualEditMode)) Color.White else SageAccent)
+                                                        )
+                                                    }
+                                                    if (hasMood) {
+                                                        Box(
+                                                            modifier = Modifier
+                                                                .size(4.dp)
+                                                                .clip(CircleShape)
+                                                                .background(if (isPeriod || (isSelected && !menstrualEditMode)) Color.White else MoodLilac)
+                                                        )
+                                                    }
+                                                }
                                             }
                                         }
                                     }
@@ -950,7 +1834,7 @@ fun MonthlyView(
 
                     Spacer(modifier = Modifier.height(10.dp))
                     HorizontalDivider(color = SandBeige)
-                    Spacer(modifier = Modifier.height(10.dp))
+                    Spacer(modifier = Modifier.height(8.dp))
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -959,12 +1843,23 @@ fun MonthlyView(
                     ) {
                         LegendDot(color = PeriodCoral, label = "Menstruação")
                         LegendDot(color = PeriodSoftBg, borderColor = PeriodCoral, label = "Previsto")
-                        LegendDot(color = FertileSoftBg, borderColor = FertileSage, label = "Período fértil")
+                        LegendDot(color = FertileSoftBg, borderColor = FertileSage, label = "Fértil")
+                    }
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceAround,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        LegendDot(color = RosePrimary, label = "Tarefas")
+                        LegendDot(color = SageAccent, label = "Hábitos")
+                        LegendDot(color = MoodLilac, label = "Humor")
                     }
                 }
             }
         }
 
+        // 2. Calendário Menstrual
         item {
             Card(
                 shape = RoundedCornerShape(20.dp),
@@ -1076,6 +1971,387 @@ fun MonthlyView(
                 }
             }
         }
+
+        // 3. Mapa de Humor do Mês
+        item {
+            Card(
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(containerColor = CardWhite),
+                border = BorderStroke(1.dp, SandBeige)
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Rounded.Mood, contentDescription = null, tint = MoodLilac, modifier = Modifier.size(20.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "Mapa de Humor de $monthName",
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = TextDark
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    if (moodSummary.isEmpty()) {
+                        Text(
+                            text = "Registre seus sentimentos na aba Diário para visualizar seu resumo emocional aqui.",
+                            fontSize = 12.sp,
+                            color = TextMuted
+                        )
+                    } else {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            moodSummary.forEach { (emoji, label, count) ->
+                                Row(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .background(RoseLight.copy(alpha = 0.6f))
+                                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(text = emoji, fontSize = 20.sp)
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Column {
+                                        Text(text = label, fontSize = 12.sp, fontWeight = FontWeight.Bold, color = TextDark)
+                                        Text(
+                                            text = if (count == 1) "1 registro" else "$count registros",
+                                            fontSize = 10.sp,
+                                            color = MoodLilac,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Resumo Mensal de Hábitos
+        item {
+            Card(
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(containerColor = CardWhite),
+                border = BorderStroke(1.dp, SandBeige)
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Rounded.AutoAwesome, contentDescription = null, tint = SageAccent, modifier = Modifier.size(20.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "Constância de Hábitos em $monthName",
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = TextDark
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    if (habits.isEmpty()) {
+                        Text("Nenhum hábito cadastrado.", fontSize = 12.sp, color = TextMuted)
+                    } else {
+                        habits.forEach { habit ->
+                            val doneCount = habit.completedDates.count { it.startsWith(monthPrefix) }
+                            val ratio = doneCount.toFloat() / daysInMonth.toFloat()
+                            val pct = (ratio * 100).toInt()
+
+                            Column(modifier = Modifier.padding(vertical = 4.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text(text = habit.name, fontSize = 13.sp, fontWeight = FontWeight.Medium, color = TextDark)
+                                    Text(
+                                        text = "$doneCount/$daysInMonth ($pct%)",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = SageAccent
+                                    )
+                                }
+                                Spacer(modifier = Modifier.height(4.dp))
+                                LinearProgressIndicator(
+                                    progress = { ratio },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(6.dp)
+                                        .clip(CircleShape),
+                                    color = SageAccent,
+                                    trackColor = SageLight
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 5. Metas & Focos do Mês
+        item {
+            Card(
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(containerColor = CardWhite),
+                border = BorderStroke(1.dp, SandBeige)
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Rounded.TrackChanges, contentDescription = null, tint = RosePrimary, modifier = Modifier.size(20.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "Metas & Focos de $monthName",
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = TextDark
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedTextField(
+                            value = newMonthlyGoal,
+                            onValueChange = { newMonthlyGoal = it },
+                            placeholder = { Text("Novo foco para $monthName...", fontSize = 13.sp) },
+                            modifier = Modifier.weight(1f),
+                            singleLine = true,
+                            shape = RoundedCornerShape(12.dp),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedContainerColor = BgCream,
+                                unfocusedContainerColor = BgCream,
+                                focusedBorderColor = RosePrimary,
+                                unfocusedBorderColor = SandBeige
+                            )
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        FilledIconButton(
+                            onClick = {
+                                if (newMonthlyGoal.isNotBlank()) {
+                                    monthlyGoals.add(0, CheckItem(text = newMonthlyGoal.trim()))
+                                    newMonthlyGoal = ""
+                                    storage.saveCheckList(monthlyGoalsKey, monthlyGoals)
+                                }
+                            },
+                            modifier = Modifier.size(48.dp),
+                            shape = RoundedCornerShape(12.dp),
+                            colors = IconButtonDefaults.filledIconButtonColors(containerColor = RosePrimary)
+                        ) {
+                            Icon(Icons.Rounded.Add, contentDescription = "Adicionar foco", tint = Color.White)
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    monthlyGoals.forEach { goal ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Checkbox(
+                                checked = goal.isDone,
+                                onCheckedChange = { checked ->
+                                    val idx = monthlyGoals.indexOf(goal)
+                                    if (idx >= 0) {
+                                        monthlyGoals[idx] = goal.copy(isDone = checked)
+                                        storage.saveCheckList(monthlyGoalsKey, monthlyGoals)
+                                    }
+                                },
+                                colors = CheckboxDefaults.colors(checkedColor = RosePrimary)
+                            )
+                            Text(
+                                text = goal.text,
+                                fontSize = 13.sp,
+                                color = if (goal.isDone) TextMuted else TextDark,
+                                textDecoration = if (goal.isDone) TextDecoration.LineThrough else TextDecoration.None,
+                                modifier = Modifier.weight(1f)
+                            )
+                            IconButton(
+                                onClick = {
+                                    monthlyGoals.remove(goal)
+                                    storage.saveCheckList(monthlyGoalsKey, monthlyGoals)
+                                },
+                                modifier = Modifier.size(26.dp)
+                            ) {
+                                Icon(Icons.Rounded.Close, contentDescription = "Remover", tint = TextMuted, modifier = Modifier.size(16.dp))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 6. Controle Financeiro Simplificado / Contas Fixas do Mês
+        item {
+            val totalAmount = monthlyBills.sumOf { it.amount }
+            val paidAmount = monthlyBills.filter { it.isPaid }.sumOf { it.amount }
+            val pendingAmount = (totalAmount - paidAmount).coerceAtLeast(0.0)
+
+            Card(
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(containerColor = CardWhite),
+                border = BorderStroke(1.dp, SandBeige)
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Rounded.AccountBalanceWallet, contentDescription = null, tint = GoldWarm, modifier = Modifier.size(20.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "Contas Fixas • $monthName",
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = TextDark
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        StatMiniBox(
+                            modifier = Modifier.weight(1f),
+                            value = String.format(localePt, "R$ %.0f", paidAmount),
+                            label = "Pago",
+                            bgColor = FertileSoftBg,
+                            accentColor = FertileSage
+                        )
+                        StatMiniBox(
+                            modifier = Modifier.weight(1f),
+                            value = String.format(localePt, "R$ %.0f", pendingAmount),
+                            label = "Em aberto",
+                            bgColor = PeriodSoftBg,
+                            accentColor = PeriodCoral
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedTextField(
+                            value = newBillTitle,
+                            onValueChange = { newBillTitle = it },
+                            placeholder = { Text("Conta...", fontSize = 12.sp) },
+                            modifier = Modifier.weight(1.4f),
+                            singleLine = true,
+                            shape = RoundedCornerShape(12.dp)
+                        )
+                        OutlinedTextField(
+                            value = newBillAmount,
+                            onValueChange = { newBillAmount = it },
+                            placeholder = { Text("R$", fontSize = 12.sp) },
+                            modifier = Modifier.weight(0.9f),
+                            singleLine = true,
+                            shape = RoundedCornerShape(12.dp)
+                        )
+                        OutlinedTextField(
+                            value = newBillDue,
+                            onValueChange = { if (it.length <= 2) newBillDue = it.filter { c -> c.isDigit() } },
+                            placeholder = { Text("Dia", fontSize = 12.sp) },
+                            modifier = Modifier.width(56.dp),
+                            singleLine = true,
+                            shape = RoundedCornerShape(12.dp)
+                        )
+                        FilledIconButton(
+                            onClick = {
+                                if (newBillTitle.isNotBlank()) {
+                                    val parsedVal = newBillAmount.replace(",", ".").toDoubleOrNull() ?: 0.0
+                                    monthlyBills.add(
+                                        FixedBillItem(
+                                            title = newBillTitle.trim(),
+                                            amount = parsedVal,
+                                            dueDay = newBillDue
+                                        )
+                                    )
+                                    storage.saveBills(monthlyBillsKey, monthlyBills)
+                                    newBillTitle = ""
+                                    newBillAmount = ""
+                                    newBillDue = ""
+                                }
+                            },
+                            modifier = Modifier.size(46.dp),
+                            shape = RoundedCornerShape(12.dp),
+                            colors = IconButtonDefaults.filledIconButtonColors(containerColor = GoldWarm)
+                        ) {
+                            Icon(Icons.Rounded.Add, contentDescription = "Adicionar conta", tint = Color.White)
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    monthlyBills.forEach { bill ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 3.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(BgCream)
+                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Checkbox(
+                                checked = bill.isPaid,
+                                onCheckedChange = { paid ->
+                                    val idx = monthlyBills.indexOf(bill)
+                                    if (idx >= 0) {
+                                        monthlyBills[idx] = bill.copy(isPaid = paid)
+                                        storage.saveBills(monthlyBillsKey, monthlyBills)
+                                    }
+                                },
+                                colors = CheckboxDefaults.colors(checkedColor = FertileSage)
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = bill.title,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (bill.isPaid) TextMuted else TextDark,
+                                    textDecoration = if (bill.isPaid) TextDecoration.LineThrough else TextDecoration.None
+                                )
+                                val subtitleParts = buildList {
+                                    if (bill.amount > 0) add(String.format(localePt, "R$ %.2f", bill.amount))
+                                    if (bill.dueDay.isNotEmpty()) add("Venc. dia ${bill.dueDay}")
+                                }
+                                if (subtitleParts.isNotEmpty()) {
+                                    Text(
+                                        text = subtitleParts.joinToString(" • "),
+                                        fontSize = 11.sp,
+                                        color = TextMuted
+                                    )
+                                }
+                            }
+                            IconButton(
+                                onClick = {
+                                    monthlyBills.remove(bill)
+                                    storage.saveBills(monthlyBillsKey, monthlyBills)
+                                },
+                                modifier = Modifier.size(26.dp)
+                            ) {
+                                Icon(Icons.Rounded.Close, contentDescription = "Excluir conta", tint = TextMuted, modifier = Modifier.size(16.dp))
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1129,7 +2405,6 @@ fun DailyViewWithPager(
     )
     val coroutineScope = rememberCoroutineScope()
 
-    // Sincroniza o pager quando a data muda externamente (ex.: botão "Hoje" ou clique no calendário mensal)
     LaunchedEffect(selectedDate) {
         val targetPage = initialPage + ChronoUnit.DAYS.between(anchorDate, selectedDate).toInt()
         if (targetPage in 0 until 10000 && pagerState.currentPage != targetPage) {
@@ -1137,7 +2412,6 @@ fun DailyViewWithPager(
         }
     }
 
-    // Sincroniza a data selecionada quando o usuário desliza a página lateralmente
     LaunchedEffect(pagerState.currentPage) {
         val pageDate = anchorDate.plusDays((pagerState.currentPage - initialPage).toLong())
         if (pageDate != selectedDate) {
@@ -1238,7 +2512,6 @@ fun SingleDayUnifiedScrollPage(
     val formattedDate = pageDate.format(DateTimeFormatter.ofPattern("dd 'de' MMMM", localePt))
     val isToday = pageDate == LocalDate.now()
 
-    // Estados locais da seção ativa dentro da LazyColumn unificada
     var simpleInputText by remember(activeSection, pageDate) { mutableStateOf("") }
 
     var shoppingInputText by remember { mutableStateOf("") }
@@ -1303,13 +2576,11 @@ fun SingleDayUnifiedScrollPage(
         )
     }
 
-    // Única LazyColumn englobando toda a página para rolagem fluida e sem aperto
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(bottom = 36.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        // 1. Cabeçalho da data (rola suavemente para cima ao descer a lista)
         item(key = "day_header") {
             Row(
                 modifier = Modifier
@@ -1383,7 +2654,6 @@ fun SingleDayUnifiedScrollPage(
             }
         }
 
-        // 2. Barra de seções presa no topo ao rolar (stickyHeader)
         stickyHeader(key = "sections_sticky_bar") {
             Surface(
                 color = BgCream,
@@ -1434,7 +2704,6 @@ fun SingleDayUnifiedScrollPage(
             }
         }
 
-        // 3. Banner da seção ativa
         item(key = "section_banner") {
             Box(modifier = Modifier.padding(horizontal = 16.dp)) {
                 SectionBanner(
@@ -1445,7 +2714,6 @@ fun SingleDayUnifiedScrollPage(
             }
         }
 
-        // 4. Conteúdo dinâmico da seção integrada diretamente à LazyColumn
         when (activeSection) {
             PlannerSection.TAREFAS -> simpleChecklistItems(
                 placeholder = "Nova tarefa pessoal...",
@@ -1459,7 +2727,7 @@ fun SingleDayUnifiedScrollPage(
 
             PlannerSection.TRABALHO -> simpleChecklistItems(
                 placeholder = "Nova demanda de trabalho...",
-                accentColor = Color(0xFF8A9AB8),
+                accentColor = SlateBlue,
                 inputText = simpleInputText,
                 onInputChange = { simpleInputText = it },
                 items = workTasks,
@@ -1469,7 +2737,7 @@ fun SingleDayUnifiedScrollPage(
 
             PlannerSection.CASA -> simpleChecklistItems(
                 placeholder = "Adicionar cuidado com a casa...",
-                accentColor = Color(0xFFC99E76),
+                accentColor = GoldWarm,
                 inputText = simpleInputText,
                 onInputChange = { simpleInputText = it },
                 items = homeRoutines,
@@ -2373,7 +3641,7 @@ fun LazyListScope.moodDiaryItems(
                         }
                     },
                     modifier = Modifier.align(Alignment.End),
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFB8869B)),
+                    colors = ButtonDefaults.buttonColors(containerColor = MoodLilac),
                     shape = RoundedCornerShape(12.dp)
                 ) {
                     Text("Salvar registro")
@@ -2402,7 +3670,7 @@ fun LazyListScope.moodDiaryItems(
                 shape = RoundedCornerShape(12.dp),
                 colors = FilterChipDefaults.filterChipColors(
                     containerColor = CardWhite,
-                    selectedContainerColor = Color(0xFFB8869B),
+                    selectedContainerColor = MoodLilac,
                     selectedLabelColor = Color.White
                 )
             )
@@ -2419,7 +3687,7 @@ fun LazyListScope.moodDiaryItems(
                 shape = RoundedCornerShape(12.dp),
                 colors = FilterChipDefaults.filterChipColors(
                     containerColor = CardWhite,
-                    selectedContainerColor = Color(0xFFB8869B),
+                    selectedContainerColor = MoodLilac,
                     selectedLabelColor = Color.White
                 )
             )
