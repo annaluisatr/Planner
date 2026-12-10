@@ -1,16 +1,9 @@
 package com.example.plannerdigital
 
-import android.Manifest
-import android.content.ContentValues
 import android.content.Context
-import android.content.pm.PackageManager
 import android.os.Bundle
-import android.provider.CalendarContract
-import android.widget.Toast
 import androidx.activity.ComponentActivity
-import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -40,17 +33,14 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.core.content.ContextCompat
 import org.json.JSONArray
 import org.json.JSONObject
 import java.time.LocalDate
 import java.time.Month
 import java.time.YearMonth
-import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.time.format.TextStyle
 import java.util.Locale
-import java.util.TimeZone
 
 // Paleta de Cores Clean & Feminina
 val BgCream = Color(0xFFFAF7F5)
@@ -111,7 +101,7 @@ enum class PlannerSection(
     TAREFAS(
         "Tarefas",
         "Lista de Tarefas do Dia",
-        "Organize suas prioridades pessoais e agenda",
+        "Organize suas prioridades pessoais do dia",
         Icons.Rounded.CheckCircleOutline,
         RosePrimary
     ),
@@ -159,19 +149,11 @@ enum class PlannerSection(
     )
 }
 
-data class CalendarAccountOption(
-    val id: Long,
-    val displayName: String,
-    val accountName: String,
-    val isGoogle: Boolean
-)
-
 data class CheckItem(
     val id: Long = System.nanoTime(),
     val text: String,
     val isDone: Boolean = false,
-    val tag: String = "",
-    val calendarEventId: Long? = null
+    val tag: String = ""
 )
 
 data class HabitItem(
@@ -196,204 +178,9 @@ data class NoteItem(
     val date: String
 )
 
-// ==================== SINCRONIZAÇÃO NATIVA COM GOOGLE AGENDA ====================
-object GoogleCalendarSyncHelper {
-
-    fun hasPermissions(context: Context): Boolean {
-        val readGranted = ContextCompat.checkSelfPermission(
-            context, Manifest.permission.READ_CALENDAR
-        ) == PackageManager.PERMISSION_GRANTED
-        val writeGranted = ContextCompat.checkSelfPermission(
-            context, Manifest.permission.WRITE_CALENDAR
-        ) == PackageManager.PERMISSION_GRANTED
-        return readGranted && writeGranted
-    }
-
-    fun getAvailableCalendars(context: Context): List<CalendarAccountOption> {
-        if (!hasPermissions(context)) return emptyList()
-
-        val projection = arrayOf(
-            CalendarContract.Calendars._ID,
-            CalendarContract.Calendars.ACCOUNT_NAME,
-            CalendarContract.Calendars.ACCOUNT_TYPE,
-            CalendarContract.Calendars.CALENDAR_DISPLAY_NAME,
-            CalendarContract.Calendars.CALENDAR_ACCESS_LEVEL
-        )
-
-        val selection = "${CalendarContract.Calendars.CALENDAR_ACCESS_LEVEL} >= ?"
-        val selectionArgs = arrayOf(CalendarContract.Calendars.CAL_ACCESS_CONTRIBUTOR.toString())
-
-        val list = mutableListOf<CalendarAccountOption>()
-        try {
-            context.contentResolver.query(
-                CalendarContract.Calendars.CONTENT_URI,
-                projection,
-                selection,
-                selectionArgs,
-                null
-            )?.use { cursor ->
-                while (cursor.moveToNext()) {
-                    val id = cursor.getLong(0)
-                    val accountName = cursor.getString(1) ?: "Local"
-                    val accountType = cursor.getString(2) ?: ""
-                    val displayName = cursor.getString(3) ?: accountName
-                    val isGoogle = accountType == "com.google"
-
-                    list.add(
-                        CalendarAccountOption(
-                            id = id,
-                            displayName = displayName,
-                            accountName = accountName,
-                            isGoogle = isGoogle
-                        )
-                    )
-                }
-            }
-        } catch (_: Exception) {
-        }
-
-        return list.sortedByDescending {
-            when {
-                it.isGoogle && it.accountName.contains("@") &&
-                        (it.displayName.equals(it.accountName, true) || it.displayName.equals("Eventos", true)) -> 3
-                it.isGoogle -> 2
-                else -> 1
-            }
-        }
-    }
-
-    fun resolveTargetCalendar(context: Context, savedCalendarId: Long?): CalendarAccountOption? {
-        val available = getAvailableCalendars(context)
-        if (available.isEmpty()) return null
-        if (savedCalendarId != null && savedCalendarId > 0L) {
-            available.find { it.id == savedCalendarId }?.let { return it }
-        }
-        return available.first()
-    }
-
-    fun importEventsForDate(
-        context: Context,
-        date: LocalDate,
-        targetCalendarId: Long? = null
-    ): List<CheckItem> {
-        if (!hasPermissions(context)) return emptyList()
-
-        val zone = ZoneId.systemDefault()
-        val startMillis = date.atStartOfDay(zone).toInstant().toEpochMilli()
-        val endMillis = date.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli() - 1
-
-        val projection = arrayOf(
-            CalendarContract.Events._ID,
-            CalendarContract.Events.TITLE,
-            CalendarContract.Events.DTSTART,
-            CalendarContract.Events.CALENDAR_ID
-        )
-
-        val selection = if (targetCalendarId != null && targetCalendarId > 0L) {
-            "(${CalendarContract.Events.DTSTART} >= ?) AND (${CalendarContract.Events.DTSTART} <= ?) AND (${CalendarContract.Events.DELETED} != 1) AND (${CalendarContract.Events.CALENDAR_ID} = ?)"
-        } else {
-            "(${CalendarContract.Events.DTSTART} >= ?) AND (${CalendarContract.Events.DTSTART} <= ?) AND (${CalendarContract.Events.DELETED} != 1)"
-        }
-
-        val selectionArgs = if (targetCalendarId != null && targetCalendarId > 0L) {
-            arrayOf(startMillis.toString(), endMillis.toString(), targetCalendarId.toString())
-        } else {
-            arrayOf(startMillis.toString(), endMillis.toString())
-        }
-
-        val imported = mutableListOf<CheckItem>()
-        try {
-            context.contentResolver.query(
-                CalendarContract.Events.CONTENT_URI,
-                projection,
-                selection,
-                selectionArgs,
-                "${CalendarContract.Events.DTSTART} ASC"
-            )?.use { cursor ->
-                while (cursor.moveToNext()) {
-                    val eventId = cursor.getLong(0)
-                    val title = cursor.getString(1) ?: continue
-                    if (title.isNotBlank()) {
-                        imported.add(
-                            CheckItem(
-                                text = title,
-                                isDone = false,
-                                tag = "Google Agenda",
-                                calendarEventId = eventId
-                            )
-                        )
-                    }
-                }
-            }
-        } catch (_: Exception) {
-        }
-        return imported
-    }
-
-    fun exportTaskToCalendar(
-        context: Context,
-        title: String,
-        date: LocalDate,
-        savedCalendarId: Long?,
-        showToast: Boolean = true
-    ): Long? {
-        if (!hasPermissions(context)) {
-            if (showToast) Toast.makeText(context, "Sem permissão de Agenda.", Toast.LENGTH_SHORT).show()
-            return null
-        }
-        val targetCalendar = resolveTargetCalendar(context, savedCalendarId)
-        if (targetCalendar == null) {
-            if (showToast) {
-                Toast.makeText(context, "Nenhuma conta Google Agenda encontrada.", Toast.LENGTH_LONG).show()
-            }
-            return null
-        }
-
-        val startMillis = date.atTime(9, 0)
-            .atZone(ZoneId.systemDefault())
-            .toInstant()
-            .toEpochMilli()
-        val endMillis = startMillis + 60 * 60 * 1000
-
-        val values = ContentValues().apply {
-            put(CalendarContract.Events.DTSTART, startMillis)
-            put(CalendarContract.Events.DTEND, endMillis)
-            put(CalendarContract.Events.TITLE, title)
-            put(CalendarContract.Events.DESCRIPTION, "Sincronizado pelo Meu Planner")
-            put(CalendarContract.Events.CALENDAR_ID, targetCalendar.id)
-            put(CalendarContract.Events.EVENT_TIMEZONE, TimeZone.getDefault().id)
-        }
-
-        return try {
-            val uri = context.contentResolver.insert(CalendarContract.Events.CONTENT_URI, values)
-            val eventId = uri?.lastPathSegment?.toLongOrNull()
-            if (eventId != null && showToast) {
-                Toast.makeText(
-                    context,
-                    "Salvo na agenda: ${targetCalendar.accountName}",
-                    Toast.LENGTH_SHORT
-                ).show()
-            }
-            eventId
-        } catch (e: Exception) {
-            if (showToast) Toast.makeText(context, "Erro ao salvar: ${e.message}", Toast.LENGTH_LONG).show()
-            null
-        }
-    }
-}
-
 // ==================== PERSISTÊNCIA LOCAL ====================
 class PlannerStorage(context: Context) {
     private val prefs = context.getSharedPreferences("planner_digital_prefs", Context.MODE_PRIVATE)
-
-    fun saveSelectedCalendarId(id: Long) {
-        prefs.edit().putLong("selected_google_calendar_id", id).apply()
-    }
-
-    fun loadSelectedCalendarId(): Long? {
-        val id = prefs.getLong("selected_google_calendar_id", -1L)
-        return if (id > 0L) id else null
-    }
 
     fun saveCheckList(key: String, list: List<CheckItem>) {
         val array = JSONArray()
@@ -403,7 +190,6 @@ class PlannerStorage(context: Context) {
                 put("text", item.text)
                 put("isDone", item.isDone)
                 put("tag", item.tag)
-                if (item.calendarEventId != null) put("calendarEventId", item.calendarEventId)
             }
             array.put(obj)
         }
@@ -420,8 +206,7 @@ class PlannerStorage(context: Context) {
                     id = obj.optLong("id", System.nanoTime() + i),
                     text = obj.getString("text"),
                     isDone = obj.optBoolean("isDone", false),
-                    tag = obj.optString("tag", ""),
-                    calendarEventId = if (obj.has("calendarEventId")) obj.getLong("calendarEventId") else null
+                    tag = obj.optString("tag", "")
                 )
             }
         } catch (_: Exception) {
@@ -560,11 +345,6 @@ fun PlannerMainScreen() {
     var viewMode by remember { mutableStateOf(PlannerViewMode.DIARIO) }
     var activeSection by remember { mutableStateOf(PlannerSection.TAREFAS) }
 
-    // Conta / agenda selecionada pelo usuário
-    var selectedCalendarId by remember { mutableStateOf(storage.loadSelectedCalendarId()) }
-    var showCalendarPickerDialog by remember { mutableStateOf(false) }
-    var availableCalendars by remember { mutableStateOf<List<CalendarAccountOption>>(emptyList()) }
-
     val dailyTasksKey = "daily_tasks_$selectedDate"
     val dailyTasks = remember { mutableStateListOf<CheckItem>() }
 
@@ -665,75 +445,6 @@ fun PlannerMainScreen() {
     }
     var cycleLength by remember { mutableIntStateOf(storage.loadCycleLength()) }
 
-    fun syncWithGoogleCalendar(targetDate: LocalDate, showFeedback: Boolean = false) {
-        if (!GoogleCalendarSyncHelper.hasPermissions(context)) return
-
-        val resolved = GoogleCalendarSyncHelper.resolveTargetCalendar(context, selectedCalendarId)
-        val keyForDate = "daily_tasks_$targetDate"
-
-        val importedEvents = GoogleCalendarSyncHelper.importEventsForDate(
-            context = context,
-            date = targetDate,
-            targetCalendarId = resolved?.id
-        )
-        var addedCount = 0
-        importedEvents.forEach { eventItem ->
-            val alreadyExists = dailyTasks.any {
-                (it.calendarEventId != null && it.calendarEventId == eventItem.calendarEventId) ||
-                        it.text.equals(eventItem.text, ignoreCase = true)
-            }
-            if (!alreadyExists) {
-                dailyTasks.add(0, eventItem)
-                addedCount++
-            }
-        }
-
-        var exportedCount = 0
-        for (i in dailyTasks.indices) {
-            val task = dailyTasks[i]
-            if (task.calendarEventId == null && !task.isDone) {
-                val createdId = GoogleCalendarSyncHelper.exportTaskToCalendar(
-                    context = context,
-                    title = task.text,
-                    date = targetDate,
-                    savedCalendarId = resolved?.id,
-                    showToast = false
-                )
-                if (createdId != null) {
-                    dailyTasks[i] = task.copy(calendarEventId = createdId, tag = "Google Agenda")
-                    exportedCount++
-                }
-            }
-        }
-
-        storage.saveCheckList(keyForDate, dailyTasks)
-
-        if (showFeedback) {
-            val accountMsg = resolved?.accountName ?: "Agenda"
-            Toast.makeText(
-                context,
-                "$accountMsg: $addedCount importado(s), $exportedCount enviado(s).",
-                Toast.LENGTH_SHORT
-            ).show()
-        }
-    }
-
-    val permissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestMultiplePermissions()
-    ) { permissions ->
-        val granted = permissions.values.all { it }
-        if (granted) {
-            availableCalendars = GoogleCalendarSyncHelper.getAvailableCalendars(context)
-            syncWithGoogleCalendar(selectedDate, showFeedback = true)
-        } else {
-            Toast.makeText(
-                context,
-                "Permita o acesso à Agenda para importar e exportar eventos.",
-                Toast.LENGTH_SHORT
-            ).show()
-        }
-    }
-
     LaunchedEffect(selectedDate) {
         val currentKey = "daily_tasks_$selectedDate"
         val defaultToday = if (selectedDate == LocalDate.now()) {
@@ -747,96 +458,6 @@ fun PlannerMainScreen() {
 
         dailyTasks.clear()
         dailyTasks.addAll(storage.loadCheckList(currentKey, defaultToday))
-
-        if (GoogleCalendarSyncHelper.hasPermissions(context)) {
-            availableCalendars = GoogleCalendarSyncHelper.getAvailableCalendars(context)
-            syncWithGoogleCalendar(selectedDate, showFeedback = false)
-        } else {
-            permissionLauncher.launch(
-                arrayOf(
-                    Manifest.permission.READ_CALENDAR,
-                    Manifest.permission.WRITE_CALENDAR
-                )
-            )
-        }
-    }
-
-    // Diálogo para escolher qual conta / agenda sincronizar
-    if (showCalendarPickerDialog) {
-        AlertDialog(
-            onDismissRequest = { showCalendarPickerDialog = false },
-            containerColor = CardWhite,
-            title = {
-                Text(
-                    text = "Escolher Conta da Agenda",
-                    fontWeight = FontWeight.Bold,
-                    color = TextDark
-                )
-            },
-            text = {
-                if (availableCalendars.isEmpty()) {
-                    Text(
-                        text = "Nenhuma conta Google Agenda encontrada nas configurações deste celular.",
-                        fontSize = 13.sp,
-                        color = TextMuted
-                    )
-                } else {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(
-                            text = "Selecione em qual e-mail suas tarefas devem ser salvas:",
-                            fontSize = 13.sp,
-                            color = TextMuted
-                        )
-                        val currentResolvedId = GoogleCalendarSyncHelper.resolveTargetCalendar(
-                            context, selectedCalendarId
-                        )?.id
-
-                        availableCalendars.forEach { cal ->
-                            val isSelected = cal.id == currentResolvedId
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .background(if (isSelected) RoseLight else BgCream)
-                                    .clickable {
-                                        selectedCalendarId = cal.id
-                                        storage.saveSelectedCalendarId(cal.id)
-                                        showCalendarPickerDialog = false
-                                        syncWithGoogleCalendar(selectedDate, showFeedback = true)
-                                    }
-                                    .padding(12.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                RadioButton(
-                                    selected = isSelected,
-                                    onClick = null,
-                                    colors = RadioButtonDefaults.colors(selectedColor = RosePrimary)
-                                )
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Column {
-                                    Text(
-                                        text = cal.displayName,
-                                        fontWeight = FontWeight.Bold,
-                                        fontSize = 14.sp,
-                                        color = TextDark
-                                    )
-                                    Text(
-                                        text = cal.accountName,
-                                        fontSize = 12.sp,
-                                        color = TextMuted
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = { showCalendarPickerDialog = false }) {
-                    Text("Fechar", color = RosePrimary, fontWeight = FontWeight.Bold)
-                }
-            }
-        )
     }
 
     Scaffold(
@@ -849,31 +470,6 @@ fun PlannerMainScreen() {
                 onGoToToday = {
                     selectedDate = LocalDate.now()
                     viewMode = PlannerViewMode.DIARIO
-                },
-                onOpenCalendarAccountPicker = {
-                    if (GoogleCalendarSyncHelper.hasPermissions(context)) {
-                        availableCalendars = GoogleCalendarSyncHelper.getAvailableCalendars(context)
-                        showCalendarPickerDialog = true
-                    } else {
-                        permissionLauncher.launch(
-                            arrayOf(
-                                Manifest.permission.READ_CALENDAR,
-                                Manifest.permission.WRITE_CALENDAR
-                            )
-                        )
-                    }
-                },
-                onSyncGoogleCalendar = {
-                    if (GoogleCalendarSyncHelper.hasPermissions(context)) {
-                        syncWithGoogleCalendar(selectedDate, showFeedback = true)
-                    } else {
-                        permissionLauncher.launch(
-                            arrayOf(
-                                Manifest.permission.READ_CALENDAR,
-                                Manifest.permission.WRITE_CALENDAR
-                            )
-                        )
-                    }
                 }
             )
         }
@@ -940,26 +536,7 @@ fun PlannerMainScreen() {
                         moodEntries = moodEntries,
                         onSaveMoods = { storage.saveMoods(moodEntries) },
                         notesList = notesList,
-                        onSaveNotes = { storage.saveNotes(notesList) },
-                        onExportTaskToGoogleCalendar = { taskTitle ->
-                            if (GoogleCalendarSyncHelper.hasPermissions(context)) {
-                                GoogleCalendarSyncHelper.exportTaskToCalendar(
-                                    context = context,
-                                    title = taskTitle,
-                                    date = selectedDate,
-                                    savedCalendarId = selectedCalendarId,
-                                    showToast = true
-                                )
-                            } else {
-                                permissionLauncher.launch(
-                                    arrayOf(
-                                        Manifest.permission.READ_CALENDAR,
-                                        Manifest.permission.WRITE_CALENDAR
-                                    )
-                                )
-                                null
-                            }
-                        }
+                        onSaveNotes = { storage.saveNotes(notesList) }
                     )
                 }
             }
@@ -972,9 +549,7 @@ fun PlannerHeader(
     selectedDate: LocalDate,
     viewMode: PlannerViewMode,
     onViewModeChange: (PlannerViewMode) -> Unit,
-    onGoToToday: () -> Unit,
-    onOpenCalendarAccountPicker: () -> Unit,
-    onSyncGoogleCalendar: () -> Unit
+    onGoToToday: () -> Unit
 ) {
     val localePt = Locale("pt", "BR")
     val monthName = selectedDate.month.getDisplayName(TextStyle.FULL, localePt)
@@ -990,7 +565,7 @@ fun PlannerHeader(
             modifier = Modifier
                 .fillMaxWidth()
                 .statusBarsPadding()
-                .padding(horizontal = 18.dp, vertical = 14.dp)
+                .padding(horizontal = 20.dp, vertical = 14.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -1007,67 +582,31 @@ fun PlannerHeader(
                     )
                     Text(
                         text = "$monthName ${selectedDate.year}",
-                        fontSize = 20.sp,
+                        fontSize = 21.sp,
                         fontWeight = FontWeight.Bold,
                         color = TextDark
                     )
                 }
 
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    if (!isToday || viewMode != PlannerViewMode.DIARIO) {
-                        OutlinedButton(
-                            onClick = onGoToToday,
-                            shape = RoundedCornerShape(14.dp),
-                            border = BorderStroke(1.dp, RosePrimary),
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
-                        ) {
-                            Text(
-                                text = "Hoje",
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = RosePrimary
-                            )
-                        }
-                    }
-
-                    // Botão para escolher o e-mail da Agenda
-                    IconButton(
-                        onClick = onOpenCalendarAccountPicker,
-                        modifier = Modifier
-                            .size(36.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(BgCream)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.AccountCircle,
-                            contentDescription = "Escolher e-mail da Agenda",
-                            tint = RosePrimary,
-                            modifier = Modifier.size(20.dp)
-                        )
-                    }
-
-                    FilledTonalButton(
-                        onClick = onSyncGoogleCalendar,
-                        colors = ButtonDefaults.filledTonalButtonColors(
-                            containerColor = RoseLight,
-                            contentColor = RosePrimary
-                        ),
+                if (!isToday || viewMode != PlannerViewMode.DIARIO) {
+                    OutlinedButton(
+                        onClick = onGoToToday,
                         shape = RoundedCornerShape(14.dp),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)
+                        border = BorderStroke(1.dp, RosePrimary),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
                     ) {
                         Icon(
-                            imageVector = Icons.Rounded.Sync,
-                            contentDescription = "Sincronizar Agenda",
+                            imageVector = Icons.Rounded.Today,
+                            contentDescription = "Voltar para Hoje",
+                            tint = RosePrimary,
                             modifier = Modifier.size(16.dp)
                         )
-                        Spacer(modifier = Modifier.width(4.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
                         Text(
-                            text = "Agenda",
+                            text = "Hoje",
                             fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold
+                            fontWeight = FontWeight.Bold,
+                            color = RosePrimary
                         )
                     }
                 }
@@ -1515,7 +1054,7 @@ fun LegendDot(color: Color, borderColor: Color = color, label: String) {
     }
 }
 
-// ==================== VISÃO DIÁRIA (TOPO FIXO ATÉ O BANNER DA ABA) ====================
+// ==================== VISÃO DIÁRIA ====================
 @Composable
 fun DailyView(
     selectedDate: LocalDate,
@@ -1536,8 +1075,7 @@ fun DailyView(
     moodEntries: MutableList<MoodEntry>,
     onSaveMoods: () -> Unit,
     notesList: MutableList<NoteItem>,
-    onSaveNotes: () -> Unit,
-    onExportTaskToGoogleCalendar: (String) -> Long?
+    onSaveNotes: () -> Unit
 ) {
     val localePt = Locale("pt", "BR")
     val dayOfWeekName = selectedDate.dayOfWeek.getDisplayName(TextStyle.FULL, localePt)
@@ -1680,23 +1218,17 @@ fun DailyView(
         ) {
             when (activeSection) {
                 PlannerSection.TAREFAS -> ChecklistSection(
-                    placeholder = "Nova tarefa (sincroniza com Google Agenda)...",
+                    placeholder = "Nova tarefa pessoal...",
                     accentColor = RosePrimary,
                     items = dailyTasks,
-                    onListChanged = onSaveDailyTasks,
-                    autoExportOnAdd = true,
-                    showCalendarExport = true,
-                    onExportToCalendar = onExportTaskToGoogleCalendar
+                    onListChanged = onSaveDailyTasks
                 )
 
                 PlannerSection.TRABALHO -> ChecklistSection(
                     placeholder = "Nova demanda de trabalho...",
                     accentColor = Color(0xFF8A9AB8),
                     items = workTasks,
-                    onListChanged = onSaveWorkTasks,
-                    autoExportOnAdd = true,
-                    showCalendarExport = true,
-                    onExportToCalendar = onExportTaskToGoogleCalendar
+                    onListChanged = onSaveWorkTasks
                 )
 
                 PlannerSection.CASA -> ChecklistSection(
@@ -1733,16 +1265,13 @@ fun DailyView(
     }
 }
 
-// ==================== CHECKLIST COM ROLAGEM UNIFICADA ====================
+// ==================== CHECKLIST ====================
 @Composable
 fun ChecklistSection(
     placeholder: String,
     accentColor: Color,
     items: MutableList<CheckItem>,
-    onListChanged: () -> Unit,
-    autoExportOnAdd: Boolean = false,
-    showCalendarExport: Boolean = false,
-    onExportToCalendar: (String) -> Long? = { null }
+    onListChanged: () -> Unit
 ) {
     var newText by remember { mutableStateOf("") }
 
@@ -1776,16 +1305,7 @@ fun ChecklistSection(
                 FilledIconButton(
                     onClick = {
                         if (newText.isNotBlank()) {
-                            val cleanText = newText.trim()
-                            val eventId = if (autoExportOnAdd) onExportToCalendar(cleanText) else null
-                            items.add(
-                                0,
-                                CheckItem(
-                                    text = cleanText,
-                                    tag = if (eventId != null) "Google Agenda" else "",
-                                    calendarEventId = eventId
-                                )
-                            )
+                            items.add(0, CheckItem(text = newText.trim()))
                             newText = ""
                             onListChanged()
                         }
@@ -1839,26 +1359,6 @@ fun ChecklistSection(
                         }
                     }
 
-                    if (showCalendarExport) {
-                        IconButton(onClick = {
-                            val newId = onExportToCalendar(item.text)
-                            if (newId != null) {
-                                val idx = items.indexOf(item)
-                                if (idx >= 0) {
-                                    items[idx] = item.copy(calendarEventId = newId, tag = "Google Agenda")
-                                    onListChanged()
-                                }
-                            }
-                        }) {
-                            Icon(
-                                imageVector = if (item.calendarEventId != null) Icons.Rounded.EventAvailable else Icons.Rounded.Event,
-                                contentDescription = "Enviar para Google Agenda",
-                                tint = accentColor,
-                                modifier = Modifier.size(20.dp)
-                            )
-                        }
-                    }
-
                     IconButton(onClick = {
                         items.remove(item)
                         onListChanged()
@@ -1876,7 +1376,7 @@ fun ChecklistSection(
     }
 }
 
-// ==================== HABIT TRACKER COM ROLAGEM UNIFICADA ====================
+// ==================== HABIT TRACKER ====================
 @Composable
 fun HabitTrackerSection(
     habits: MutableList<HabitItem>,
@@ -2229,7 +1729,7 @@ fun MoodDiarySection(
     }
 }
 
-// ==================== NOTAS RÁPIDAS COM ROLAGEM UNIFICADA ====================
+// ==================== NOTAS RÁPIDAS ====================
 @Composable
 fun NotesSection(
     notes: MutableList<NoteItem>,
