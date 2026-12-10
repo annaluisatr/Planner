@@ -1,0 +1,1343 @@
+package com.example.plannerdigital
+
+import android.Manifest
+import android.app.AlarmManager
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.Typeface
+import android.graphics.pdf.PdfDocument
+import android.net.Uri
+import android.os.Build
+import android.util.Base64
+import android.widget.Toast
+import androidx.biometric.BiometricManager
+import androidx.biometric.BiometricPrompt
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
+import androidx.fragment.app.FragmentActivity
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
+import java.time.DayOfWeek
+import java.time.LocalDate
+import java.time.LocalDateTime
+import java.time.LocalTime
+import java.time.YearMonth
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.time.format.TextStyle
+import java.time.temporal.ChronoUnit
+import java.util.Locale
+
+// ==================== RECEPTOR DE REINICIALIZAÇÃO (BOOT_COMPLETED) ====================
+class BootCompletedReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        val action = intent.action ?: return
+        if (action == Intent.ACTION_BOOT_COMPLETED ||
+            action == "android.intent.action.QUICKBOOT_POWERON" ||
+            action == Intent.ACTION_MY_PACKAGE_REPLACED
+        ) {
+            val storage = PlannerStorage(context)
+            storage.rescheduleAllActiveReminders()
+        }
+    }
+}
+
+// ==================== RECEPTOR DE NOTIFICAÇÕES ====================
+class PlannerReminderReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        val title = intent.getStringExtra("title") ?: "Lembrete do Planner"
+        val message = intent.getStringExtra("message") ?: "Você tem um compromisso agendado."
+        val isMedication = intent.getBooleanExtra("isMedication", false)
+        val reminderId = intent.getLongExtra("reminderId", System.currentTimeMillis())
+        val hour = intent.getIntExtra("hour", -1)
+        val minute = intent.getIntExtra("minute", -1)
+
+        val channelId = "planner_reminders_channel"
+        val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channel = NotificationChannel(
+                channelId,
+                "Lembretes de Medicações e Tarefas",
+                NotificationManager.IMPORTANCE_HIGH
+            ).apply {
+                description = "Alertas agendados no Meu Planner"
+                enableVibration(true)
+            }
+            manager.createNotificationChannel(channel)
+        }
+
+        val openAppIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val contentPendingIntent = PendingIntent.getActivity(
+            context,
+            reminderId.toInt(),
+            openAppIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val notification = NotificationCompat.Builder(context, channelId)
+            .setSmallIcon(android.R.drawable.ic_popup_reminder)
+            .setContentTitle(if (isMedication) "💊 Medicação: $title" else "⏰ Tarefa: $title")
+            .setContentText(message)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setAutoCancel(true)
+            .setContentIntent(contentPendingIntent)
+            .build()
+
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+        ) {
+            NotificationManagerCompat.from(context).notify(reminderId.toInt(), notification)
+        }
+
+        if (isMedication && hour in 0..23 && minute in 0..59) {
+            ReminderScheduler.scheduleDailyMedication(
+                context = context,
+                id = reminderId,
+                title = title,
+                notes = message,
+                hour = hour,
+                minute = minute,
+                forceTomorrow = true
+            )
+        }
+    }
+}
+
+object ReminderScheduler {
+    fun scheduleDailyMedication(
+        context: Context,
+        id: Long,
+        title: String,
+        notes: String,
+        hour: Int,
+        minute: Int,
+        forceTomorrow: Boolean = false
+    ) {
+        val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+        var triggerTime = LocalDateTime.of(LocalDate.now(), LocalTime.of(hour, minute))
+        if (forceTomorrow || !triggerTime.isAfter(LocalDateTime.now())) {
+            triggerTime = triggerTime.plusDays(1)
+        }
+        val triggerMillis = triggerTime.atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
+
+        val intent = Intent(context, PlannerReminderReceiver::class.java).apply {
+            putExtra("title", title)
+            putExtra("message", notes.ifBlank { "Horário programado (${String.format("%02d:%02d", hour, minute)})" })
+            putExtra("isMedication", true)
+            putExtra("reminderId", id)
+            putExtra("hour", hour)
+            putExtra("minute", minute)
+        }
+
+        val pendingIntent = PendingIntent.getBroadcast(
+            context,
+            id.toInt(),
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        scheduleExactSafe(alarmManager, triggerMillis, pendingIntent)
+    }
+
+    fun scheduleOneTimeTask(
+        context: Context,
+        id: Long,
+        title: String,
+        date: LocalDate,
+        hour: Int,
+        minute: Int
+    ) {
+        val triggerDateTime = LocalDateTime.of(date, LocalTime.of(hour, minute))
+        if (!triggerDateTime.isAfter(LocalDateTime.now())) return
+
+        val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+        val triggerMillis = triggerDateTime.atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
+
+        val intent = Intent(context, PlannerReminderReceiver::class.java).apply {
+            putExtra("title", title)
+            putExtra("message", "Lembrete agendado para ${String.format("%02d:%02d", hour, minute)}")
+            putExtra("isMedication", false)
+            putExtra("reminderId", id)
+        }
+
+        val pendingIntent = PendingIntent.getBroadcast(
+            context,
+            id.toInt(),
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        scheduleExactSafe(alarmManager, triggerMillis, pendingIntent)
+    }
+
+    fun cancelReminder(context: Context, id: Long) {
+        val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+        val intent = Intent(context, PlannerReminderReceiver::class.java)
+        val pendingIntent = PendingIntent.getBroadcast(
+            context,
+            id.toInt(),
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        alarmManager.cancel(pendingIntent)
+    }
+
+    private fun scheduleExactSafe(alarmManager: AlarmManager, triggerMillis: Long, pendingIntent: PendingIntent) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !alarmManager.canScheduleExactAlarms()) {
+                alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerMillis, pendingIntent)
+            } else {
+                alarmManager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerMillis, pendingIntent)
+            }
+        } catch (_: SecurityException) {
+            alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerMillis, pendingIntent)
+        }
+    }
+}
+
+// ==================== AUTENTICAÇÃO BIOMÉTRICA ====================
+object BiometricLockHelper {
+    private const val ALLOWED_AUTHENTICATORS =
+        BiometricManager.Authenticators.BIOMETRIC_STRONG or
+            BiometricManager.Authenticators.BIOMETRIC_WEAK or
+            BiometricManager.Authenticators.DEVICE_CREDENTIAL
+
+    fun canAuthenticate(context: Context): Boolean {
+        val manager = BiometricManager.from(context)
+        return manager.canAuthenticate(ALLOWED_AUTHENTICATORS) == BiometricManager.BIOMETRIC_SUCCESS
+    }
+
+    fun authenticate(
+        activity: FragmentActivity,
+        title: String = "Desbloquear Meu Planner",
+        subtitle: String = "Confirme sua biometria ou senha do aparelho",
+        onSuccess: () -> Unit,
+        onError: (String) -> Unit
+    ) {
+        val executor = ContextCompat.getMainExecutor(activity)
+        val callback = object : BiometricPrompt.AuthenticationCallback() {
+            override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                super.onAuthenticationSucceeded(result)
+                onSuccess()
+            }
+
+            override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                super.onAuthenticationError(errorCode, errString)
+                if (errorCode != BiometricPrompt.ERROR_USER_CANCELED &&
+                    errorCode != BiometricPrompt.ERROR_NEGATIVE_BUTTON &&
+                    errorCode != BiometricPrompt.ERROR_CANCELED
+                ) {
+                    onError(errString.toString())
+                }
+            }
+        }
+
+        val promptInfo = BiometricPrompt.PromptInfo.Builder()
+            .setTitle(title)
+            .setSubtitle(subtitle)
+            .setAllowedAuthenticators(ALLOWED_AUTHENTICATORS)
+            .build()
+
+        BiometricPrompt(activity, executor, callback).authenticate(promptInfo)
+    }
+}
+
+// ==================== GERADOR DE PDF NATIVO ====================
+object PlannerPdfExporter {
+    fun exportAndShareMonthlyReport(
+        context: Context,
+        yearMonth: YearMonth,
+        storage: PlannerStorage,
+        habits: List<HabitItem>,
+        moodEntries: List<MoodEntry>,
+        periodDays: List<String>,
+        cycleDayLogs: Map<String, CycleDayLog>,
+        autoCycleLength: Int
+    ) {
+        try {
+            val localePt = Locale("pt", "BR")
+            val monthName = yearMonth.month.getDisplayName(TextStyle.FULL, localePt)
+                .replaceFirstChar { it.uppercase() }
+            val monthPrefix = yearMonth.toString()
+
+            val pdf = PdfDocument()
+            val pageInfo = PdfDocument.PageInfo.Builder(595, 842, 1).create()
+            var page = pdf.startPage(pageInfo)
+            var canvas: Canvas = page.canvas
+
+            val titlePaint = Paint().apply {
+                color = RosePrimary.toArgb()
+                textSize = 22f
+                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            }
+            val sectionPaint = Paint().apply {
+                color = TextDark.toArgb()
+                textSize = 14f
+                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            }
+            val bodyPaint = Paint().apply {
+                color = TextDark.toArgb()
+                textSize = 11f
+            }
+            val mutedPaint = Paint().apply {
+                color = TextMuted.toArgb()
+                textSize = 10f
+            }
+            val linePaint = Paint().apply {
+                color = SandBeige.toArgb()
+                strokeWidth = 2f
+            }
+
+            var y = 52f
+            fun ensureSpace(needed: Float) {
+                if (y + needed > 790f) {
+                    pdf.finishPage(page)
+                    page = pdf.startPage(pageInfo)
+                    canvas = page.canvas
+                    y = 50f
+                }
+            }
+
+            canvas.drawText("Meu Planner • Resumo de $monthName ${yearMonth.year}", 40f, y, titlePaint)
+            y += 18f
+            canvas.drawText(
+                "Gerado em ${LocalDate.now().format(DateTimeFormatter.ofPattern("dd/MM/yyyy"))}",
+                40f,
+                y,
+                mutedPaint
+            )
+            y += 14f
+            canvas.drawLine(40f, y, 555f, y, linePaint)
+            y += 24f
+
+            // Metas do mês
+            val goals = storage.loadCheckList("monthly_goals_$monthPrefix", emptyList())
+            canvas.drawText("1. Metas & Focos do Mês (${goals.size})", 40f, y, sectionPaint)
+            y += 18f
+            if (goals.isEmpty()) {
+                canvas.drawText("Nenhuma meta registrada neste mês.", 48f, y, mutedPaint)
+                y += 18f
+            } else {
+                goals.forEach { g ->
+                    ensureSpace(18f)
+                    val mark = if (g.isDone) "[✓]" else "[  ]"
+                    canvas.drawText("$mark ${g.text}", 48f, y, bodyPaint)
+                    y += 16f
+                }
+            }
+            y += 12f
+
+            // Contas fixas
+            ensureSpace(40f)
+            val bills = storage.loadBills("monthly_bills_$monthPrefix", emptyList())
+            val totalBills = bills.sumOf { it.amount }
+            val paidBills = bills.filter { it.isPaid }.sumOf { it.amount }
+            canvas.drawText(
+                "2. Contas Fixas (Pago: R$ ${String.format(localePt, "%.2f", paidBills)} / Total: R$ ${String.format(localePt, "%.2f", totalBills)})",
+                40f,
+                y,
+                sectionPaint
+            )
+            y += 18f
+            if (bills.isEmpty()) {
+                canvas.drawText("Nenhuma conta fixa cadastrada.", 48f, y, mutedPaint)
+                y += 18f
+            } else {
+                bills.forEach { b ->
+                    ensureSpace(18f)
+                    val status = if (b.isPaid) "PAGA" else "ABERTA"
+                    val due = if (b.dueDay.isNotEmpty()) " • Venc. dia ${b.dueDay}" else ""
+                    canvas.drawText(
+                        "• ${b.title}: R$ ${String.format(localePt, "%.2f", b.amount)}$due ($status)",
+                        48f,
+                        y,
+                        bodyPaint
+                    )
+                    y += 16f
+                }
+            }
+            y += 12f
+
+            // Hábitos
+            ensureSpace(40f)
+            val daysInMonth = yearMonth.lengthOfMonth()
+            canvas.drawText("3. Constância de Hábitos", 40f, y, sectionPaint)
+            y += 18f
+            if (habits.isEmpty()) {
+                canvas.drawText("Nenhum hábito cadastrado.", 48f, y, mutedPaint)
+                y += 18f
+            } else {
+                habits.forEach { h ->
+                    ensureSpace(18f)
+                    val doneCount = h.completedDates.count { it.startsWith(monthPrefix) }
+                    val pct = (doneCount * 100) / daysInMonth
+                    canvas.drawText("• ${h.name}: $doneCount de $daysInMonth dias ($pct%)", 48f, y, bodyPaint)
+                    y += 16f
+                }
+            }
+            y += 12f
+
+            // Ciclo menstrual
+            ensureSpace(40f)
+            val monthPeriodCount = periodDays.count { it.startsWith(monthPrefix) }
+            val monthLogs = cycleDayLogs.values.filter { it.isoDate.startsWith(monthPrefix) && it.hasAnyDetail() }
+            canvas.drawText("4. Saúde & Ciclo Menstrual (Média: $autoCycleLength dias)", 40f, y, sectionPaint)
+            y += 18f
+            canvas.drawText("• Dias de menstruação marcados no mês: $monthPeriodCount", 48f, y, bodyPaint)
+            y += 16f
+            monthLogs.sortedBy { it.isoDate }.forEach { log ->
+                ensureSpace(18f)
+                val dayStr = runCatching {
+                    LocalDate.parse(log.isoDate).format(DateTimeFormatter.ofPattern("dd/MM"))
+                }.getOrDefault(log.isoDate)
+                val details = buildList {
+                    if (log.flowIntensity.isNotEmpty()) add("Fluxo: ${log.flowIntensity}")
+                    if (log.cervicalMucus.isNotEmpty()) add("Muco: ${log.cervicalMucus}")
+                    if (log.hadSex) add("Relação")
+                    if (log.pmsSymptoms.isNotEmpty()) add("TPM: ${log.pmsSymptoms.joinToString(", ")}")
+                }.joinToString(" | ")
+                canvas.drawText("• Dia $dayStr: $details", 48f, y, bodyPaint)
+                y += 16f
+            }
+            y += 12f
+
+            // Páginas do diário no mês
+            ensureSpace(40f)
+            val monthDiaries = moodEntries.filter { it.isoDate.startsWith(monthPrefix) }.reversed()
+            canvas.drawText("5. Registros do Diário no Mês (${monthDiaries.size})", 40f, y, sectionPaint)
+            y += 18f
+            if (monthDiaries.isEmpty()) {
+                canvas.drawText("Nenhuma página escrita no diário neste mês.", 48f, y, mutedPaint)
+            } else {
+                monthDiaries.forEach { entry ->
+                    ensureSpace(36f)
+                    val header = "${entry.displayDate} • ${entry.moodEmoji} ${entry.moodLabel}" +
+                        if (entry.title.isNotEmpty()) " — ${entry.title}" else ""
+                    canvas.drawText(header, 48f, y, sectionPaint)
+                    y += 15f
+                    val snippet = entry.note.replace("\n", " ").take(95)
+                    if (snippet.isNotEmpty()) {
+                        canvas.drawText(snippet, 56f, y, bodyPaint)
+                        y += 16f
+                    }
+                }
+            }
+
+            pdf.finishPage(page)
+
+            val pdfDir = File(context.cacheDir, "pdfs")
+            if (!pdfDir.exists()) pdfDir.mkdirs()
+            val outFile = File(pdfDir, "MeuPlanner_${yearMonth}.pdf")
+            FileOutputStream(outFile).use { fos ->
+                pdf.writeTo(fos)
+            }
+            pdf.close()
+
+            val uri = FileProvider.getUriForFile(
+                context,
+                "${context.packageName}.fileprovider",
+                outFile
+            )
+            val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                type = "application/pdf"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            context.startActivity(Intent.createChooser(shareIntent, "Compartilhar ou Salvar PDF"))
+        } catch (_: Exception) {
+            Toast.makeText(context, "Não foi possível gerar o PDF agora.", Toast.LENGTH_LONG).show()
+        }
+    }
+}
+
+// ==================== HELPERS DE TEXTO RICO, FOTOS & CICLO ====================
+fun buildRichAnnotatedString(text: String, spans: List<RichSpanData>): AnnotatedString {
+    return buildAnnotatedString {
+        append(text)
+        spans.forEach { sp ->
+            val safeStart = sp.start.coerceIn(0, text.length)
+            val safeEnd = sp.end.coerceIn(safeStart, text.length)
+            if (safeStart < safeEnd) {
+                val decorations = mutableListOf<TextDecoration>()
+                if (sp.underline) decorations.add(TextDecoration.Underline)
+                if (sp.strikethrough) decorations.add(TextDecoration.LineThrough)
+                addStyle(
+                    style = SpanStyle(
+                        fontWeight = if (sp.bold) FontWeight.Bold else null,
+                        fontStyle = if (sp.italic) FontStyle.Italic else null,
+                        textDecoration = if (decorations.isNotEmpty()) TextDecoration.combine(decorations) else null,
+                        color = sp.textColorArgb?.let { Color(it) } ?: Color.Unspecified,
+                        background = sp.highlightColorArgb?.let { Color(it) } ?: Color.Unspecified
+                    ),
+                    start = safeStart,
+                    end = safeEnd
+                )
+            }
+        }
+    }
+}
+
+fun adjustSpansForTextEdit(
+    oldText: String,
+    newText: String,
+    oldSpans: List<RichSpanData>
+): List<RichSpanData> {
+    if (oldText == newText) return oldSpans
+    var prefix = 0
+    val minLen = minOf(oldText.length, newText.length)
+    while (prefix < minLen && oldText[prefix] == newText[prefix]) prefix++
+    var oldSuffix = oldText.length
+    var newSuffix = newText.length
+    while (oldSuffix > prefix && newSuffix > prefix && oldText[oldSuffix - 1] == newText[newSuffix - 1]) {
+        oldSuffix--
+        newSuffix--
+    }
+    val delta = newText.length - oldText.length
+    return oldSpans.mapNotNull { sp ->
+        var s = sp.start
+        var e = sp.end
+        if (s >= oldSuffix) s += delta else if (s > prefix) s = prefix
+        if (e >= oldSuffix) e += delta else if (e > prefix) e = (prefix + (newSuffix - prefix)).coerceAtLeast(s)
+        s = s.coerceIn(0, newText.length)
+        e = e.coerceIn(s, newText.length)
+        if (s < e) sp.copy(start = s, end = e) else null
+    }
+}
+
+object DiaryPhotoStorage {
+    fun getPhotosDir(context: Context): File {
+        val dir = File(context.filesDir, "diary_photos")
+        if (!dir.exists()) dir.mkdirs()
+        return dir
+    }
+
+    fun copyAndCompressUriToInternal(context: Context, uri: Uri): String? {
+        return try {
+            val input = context.contentResolver.openInputStream(uri) ?: return null
+            val originalBitmap = BitmapFactory.decodeStream(input)
+            input.close()
+            if (originalBitmap == null) return null
+
+            val maxDim = 1280
+            val width = originalBitmap.width
+            val height = originalBitmap.height
+            val scale = if (width > maxDim || height > maxDim) {
+                maxDim.toFloat() / maxOf(width, height).toFloat()
+            } else {
+                1f
+            }
+            val targetW = (width * scale).toInt().coerceAtLeast(1)
+            val targetH = (height * scale).toInt().coerceAtLeast(1)
+            val scaledBitmap = if (scale < 1f) {
+                Bitmap.createScaledBitmap(originalBitmap, targetW, targetH, true)
+            } else {
+                originalBitmap
+            }
+
+            val fileName = "diary_${System.currentTimeMillis()}_${(100..999).random()}.jpg"
+            val outFile = File(getPhotosDir(context), fileName)
+            FileOutputStream(outFile).use { fos ->
+                scaledBitmap.compress(Bitmap.CompressFormat.JPEG, 82, fos)
+            }
+            if (scaledBitmap != originalBitmap) scaledBitmap.recycle()
+            originalBitmap.recycle()
+            fileName
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun loadBitmap(context: Context, fileName: String): Bitmap? {
+        return try {
+            val file = File(getPhotosDir(context), fileName)
+            if (!file.exists()) return null
+            BitmapFactory.decodeFile(file.absolutePath)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun deletePhotoFile(context: Context, fileName: String) {
+        runCatching {
+            val file = File(getPhotosDir(context), fileName)
+            if (file.exists()) file.delete()
+        }
+    }
+}
+
+fun calculateAutomaticCycleLength(periodDays: List<String>, fallbackLength: Int = 28): Pair<Int, Boolean> {
+    val sortedDates = periodDays
+        .mapNotNull { runCatching { LocalDate.parse(it) }.getOrNull() }
+        .distinct()
+        .sorted()
+
+    val cycleStarts = sortedDates.filter { d -> !sortedDates.contains(d.minusDays(1)) }
+    if (cycleStarts.size < 2) return fallbackLength to false
+
+    val intervals = cycleStarts
+        .zipWithNext { startA, startB -> ChronoUnit.DAYS.between(startA, startB).toInt() }
+        .filter { it in 18..55 }
+
+    return if (intervals.isEmpty()) fallbackLength to false else Math.round(intervals.average()).toInt() to true
+}
+
+// ==================== PERSISTÊNCIA LOCAL + BUSCA + RECORRÊNCIA ====================
+class PlannerStorage(private val context: Context) {
+    private val prefs = context.getSharedPreferences("planner_digital_prefs", Context.MODE_PRIVATE)
+
+    fun isBiometricLockEnabled(): Boolean = prefs.getBoolean("biometric_lock_enabled", false)
+
+    fun setBiometricLockEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean("biometric_lock_enabled", enabled).apply()
+    }
+
+    fun saveRecurringRules(rules: List<RecurringTaskRule>) {
+        val arr = JSONArray()
+        rules.forEach { r ->
+            arr.put(
+                JSONObject().apply {
+                    put("id", r.id)
+                    put("text", r.text)
+                    put("recurrence", r.recurrence.code)
+                    put("startDateIso", r.startDateIso)
+                }
+            )
+        }
+        prefs.edit().putString("recurring_task_rules_v1", arr.toString()).apply()
+    }
+
+    fun loadRecurringRules(): List<RecurringTaskRule> {
+        val raw = prefs.getString("recurring_task_rules_v1", null) ?: return emptyList()
+        return try {
+            val arr = JSONArray(raw)
+            List(arr.length()) { i ->
+                val obj = arr.getJSONObject(i)
+                RecurringTaskRule(
+                    id = obj.optLong("id", System.nanoTime() + i),
+                    text = obj.getString("text"),
+                    recurrence = TaskRecurrence.fromCode(obj.optString("recurrence", "")),
+                    startDateIso = obj.optString("startDateIso", LocalDate.now().toString())
+                )
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    fun getTasksForDateWithRecurrence(date: LocalDate, defaultToday: List<CheckItem>): List<CheckItem> {
+        val key = "daily_tasks_$date"
+        val existing = loadCheckList(key, defaultToday).toMutableList()
+        val rules = loadRecurringRules()
+        var modified = false
+
+        rules.forEach { rule ->
+            val startDate = runCatching { LocalDate.parse(rule.startDateIso) }.getOrNull() ?: return@forEach
+            if (!date.isBefore(startDate)) {
+                val matches = when (rule.recurrence) {
+                    TaskRecurrence.NONE -> false
+                    TaskRecurrence.DAILY -> true
+                    TaskRecurrence.WEEKDAYS -> date.dayOfWeek != DayOfWeek.SATURDAY && date.dayOfWeek != DayOfWeek.SUNDAY
+                    TaskRecurrence.WEEKLY -> date.dayOfWeek == startDate.dayOfWeek
+                    TaskRecurrence.MONTHLY -> date.dayOfMonth == startDate.dayOfMonth
+                }
+                if (matches && existing.none { it.text.equals(rule.text, ignoreCase = true) }) {
+                    existing.add(
+                        CheckItem(
+                            text = rule.text,
+                            recurrenceCode = rule.recurrence.code
+                        )
+                    )
+                    modified = true
+                }
+            }
+        }
+
+        if (modified) {
+            saveCheckList(key, existing)
+        }
+        return existing
+    }
+
+    fun searchAll(
+        query: String,
+        selectedDate: LocalDate,
+        undatedTasks: List<CheckItem>,
+        workTasks: List<CheckItem>,
+        homeRoutines: List<CheckItem>,
+        shoppingList: List<CheckItem>,
+        notesList: List<NoteItem>,
+        moodEntries: List<MoodEntry>,
+        medications: List<MedicationReminderItem>,
+        habits: List<HabitItem>
+    ): List<GlobalSearchResult> {
+        val q = query.trim().lowercase()
+        if (q.length < 2) return emptyList()
+        val results = mutableListOf<GlobalSearchResult>()
+        val selectedIso = selectedDate.toString()
+        val formattedSelectedDay = selectedDate.format(DateTimeFormatter.ofPattern("dd/MM"))
+
+        // 0. Hábitos do dia
+        habits.filter { it.name.lowercase().contains(q) }.forEach { habit ->
+            val isDoneToday = habit.completedDates.contains(selectedIso)
+            results.add(
+                GlobalSearchResult(
+                    categoryLabel = "Hábito ($formattedSelectedDay)",
+                    title = habit.name,
+                    subtitle = if (isDoneToday) "Concluído neste dia" else "Pendente neste dia",
+                    badgeColor = HabitDotGreen,
+                    targetDate = selectedDate,
+                    targetSection = PlannerSection.HABITOS
+                )
+            )
+        }
+
+        // 1. Tarefas com data salvas
+        prefs.all.keys.filter { it.startsWith("daily_tasks_") }.sortedDescending().forEach { key ->
+            val dateStr = key.removePrefix("daily_tasks_")
+            val parsedDate = runCatching { LocalDate.parse(dateStr) }.getOrNull()
+            val formattedDay = parsedDate?.format(DateTimeFormatter.ofPattern("dd/MM/yyyy")) ?: dateStr
+            loadCheckList(key, emptyList()).forEach { item ->
+                if (item.text.lowercase().contains(q)) {
+                    results.add(
+                        GlobalSearchResult(
+                            categoryLabel = "Tarefa ($formattedDay)",
+                            title = item.text,
+                            subtitle = if (item.isDone) "Concluída" else "Pendente",
+                            badgeColor = RosePrimary,
+                            targetDate = parsedDate,
+                            targetSection = PlannerSection.TAREFAS
+                        )
+                    )
+                }
+            }
+        }
+
+        // 2. Tarefas sem data
+        undatedTasks.filter { it.text.lowercase().contains(q) }.forEach {
+            results.add(
+                GlobalSearchResult(
+                    categoryLabel = "Sem data",
+                    title = it.text,
+                    subtitle = "Pendência geral",
+                    badgeColor = RosePrimary,
+                    targetSection = PlannerSection.TAREFAS
+                )
+            )
+        }
+
+        // 3. Diário
+        moodEntries.filter {
+            it.title.lowercase().contains(q) || it.note.lowercase().contains(q) || it.moodLabel.lowercase().contains(q)
+        }.forEach { entry ->
+            val parsedDate = runCatching { LocalDate.parse(entry.isoDate) }.getOrNull()
+            results.add(
+                GlobalSearchResult(
+                    categoryLabel = "Diário (${entry.displayDate})",
+                    title = entry.title.ifBlank { "${entry.moodEmoji} ${entry.moodLabel}" },
+                    subtitle = entry.note.take(70),
+                    badgeColor = MoodDotViolet,
+                    targetDate = parsedDate,
+                    targetSection = PlannerSection.SENTIMENTOS
+                )
+            )
+        }
+
+        // 4. Notas
+        notesList.filter {
+            it.title.lowercase().contains(q) || it.content.lowercase().contains(q) || it.category.lowercase().contains(q)
+        }.forEach { note ->
+            results.add(
+                GlobalSearchResult(
+                    categoryLabel = "Nota • ${note.category}",
+                    title = note.title,
+                    subtitle = note.content.take(70),
+                    badgeColor = Color(0xFF9C8E86),
+                    targetSection = PlannerSection.NOTAS
+                )
+            )
+        }
+
+        // 5. Compras
+        shoppingList.filter { it.text.lowercase().contains(q) || it.tag.lowercase().contains(q) }.forEach { item ->
+            results.add(
+                GlobalSearchResult(
+                    categoryLabel = "Compras • ${item.tag}",
+                    title = item.text,
+                    subtitle = if (item.isDone) "No carrinho" else "Falta comprar",
+                    badgeColor = Color(0xFFD1889E),
+                    targetSection = PlannerSection.COMPRAS
+                )
+            )
+        }
+
+        // 6. Rotina da Casa & Trabalho
+        homeRoutines.filter { it.text.lowercase().contains(q) }.forEach {
+            results.add(
+                GlobalSearchResult(
+                    categoryLabel = "Rotina da Casa",
+                    title = it.text,
+                    subtitle = it.tag.ifBlank { "Casa" },
+                    badgeColor = GoldWarm,
+                    targetSection = PlannerSection.CASA
+                )
+            )
+        }
+        workTasks.filter { it.text.lowercase().contains(q) }.forEach {
+            results.add(
+                GlobalSearchResult(
+                    categoryLabel = "Trabalho",
+                    title = it.text,
+                    subtitle = it.tag.ifBlank { "Profissional" },
+                    badgeColor = SlateBlue,
+                    targetSection = PlannerSection.TRABALHO
+                )
+            )
+        }
+
+        // 7. Medicações
+        medications.filter { it.name.lowercase().contains(q) || it.dosageOrNote.lowercase().contains(q) }.forEach { med ->
+            results.add(
+                GlobalSearchResult(
+                    categoryLabel = "Medicação (${String.format("%02d:%02d", med.hour, med.minute)})",
+                    title = med.name,
+                    subtitle = med.dosageOrNote,
+                    badgeColor = MedTeal,
+                    targetSection = PlannerSection.LEMBRETES
+                )
+            )
+        }
+
+        return results.take(40)
+    }
+
+    fun rescheduleAllActiveReminders() {
+        val meds = loadMedications(emptyList())
+        meds.filter { it.isActive }.forEach { med ->
+            ReminderScheduler.scheduleDailyMedication(
+                context = context,
+                id = med.id,
+                title = med.name,
+                notes = med.dosageOrNote,
+                hour = med.hour,
+                minute = med.minute
+            )
+        }
+
+        val today = LocalDate.now()
+        prefs.all.keys
+            .filter { it.startsWith("daily_tasks_") }
+            .forEach { key ->
+                val datePart = key.removePrefix("daily_tasks_")
+                val taskDate = runCatching { LocalDate.parse(datePart) }.getOrNull() ?: return@forEach
+                if (!taskDate.isBefore(today)) {
+                    val tasks = loadCheckList(key, emptyList())
+                    tasks.filter { !it.isDone && it.reminderTime.contains(":") }.forEach { task ->
+                        val parts = task.reminderTime.split(":")
+                        val h = parts.getOrNull(0)?.toIntOrNull()
+                        val m = parts.getOrNull(1)?.toIntOrNull()
+                        if (h != null && m != null) {
+                            ReminderScheduler.scheduleOneTimeTask(
+                                context = context,
+                                id = task.id,
+                                title = task.text,
+                                date = taskDate,
+                                hour = h,
+                                minute = m
+                            )
+                        }
+                    }
+                }
+            }
+    }
+
+    fun exportAllToJson(): String {
+        val root = JSONObject()
+        root.put("app", "MeuPlanner")
+        root.put("version", 3)
+        root.put("exportedAt", LocalDateTime.now().toString())
+
+        val stringsObj = JSONObject()
+        val stringSetsObj = JSONObject()
+
+        prefs.all.forEach { (key, value) ->
+            when (value) {
+                is String -> stringsObj.put(key, value)
+                is Set<*> -> {
+                    val arr = JSONArray()
+                    value.forEach { item -> if (item is String) arr.put(item) }
+                    stringSetsObj.put(key, arr)
+                }
+            }
+        }
+
+        val photosObj = JSONObject()
+        val photosDir = DiaryPhotoStorage.getPhotosDir(context)
+        photosDir.listFiles()?.forEach { file ->
+            if (file.isFile) {
+                runCatching {
+                    val bytes = file.readBytes()
+                    photosObj.put(file.name, Base64.encodeToString(bytes, Base64.NO_WRAP))
+                }
+            }
+        }
+
+        root.put("strings", stringsObj)
+        root.put("stringSets", stringSetsObj)
+        root.put("diaryPhotosBase64", photosObj)
+        return root.toString(2)
+    }
+
+    fun importAllFromJson(rawJson: String): Boolean {
+        return try {
+            val root = JSONObject(rawJson)
+            if (root.optString("app") != "MeuPlanner") return false
+
+            val keepLockSetting = isBiometricLockEnabled()
+            val editor = prefs.edit()
+            editor.clear()
+            editor.putBoolean("biometric_lock_enabled", keepLockSetting)
+
+            val stringsObj = root.optJSONObject("strings")
+            if (stringsObj != null) {
+                val keys = stringsObj.keys()
+                while (keys.hasNext()) {
+                    val key = keys.next()
+                    editor.putString(key, stringsObj.getString(key))
+                }
+            }
+
+            val stringSetsObj = root.optJSONObject("stringSets")
+            if (stringSetsObj != null) {
+                val keys = stringSetsObj.keys()
+                while (keys.hasNext()) {
+                    val key = keys.next()
+                    val arr = stringSetsObj.getJSONArray(key)
+                    val set = mutableSetOf<String>()
+                    for (i in 0 until arr.length()) set.add(arr.getString(i))
+                    editor.putStringSet(key, set)
+                }
+            }
+
+            val photosObj = root.optJSONObject("diaryPhotosBase64")
+            if (photosObj != null) {
+                val photosDir = DiaryPhotoStorage.getPhotosDir(context)
+                val pKeys = photosObj.keys()
+                while (pKeys.hasNext()) {
+                    val fileName = pKeys.next()
+                    val b64 = photosObj.getString(fileName)
+                    runCatching {
+                        val bytes = Base64.decode(b64, Base64.DEFAULT)
+                        File(photosDir, fileName).writeBytes(bytes)
+                    }
+                }
+            }
+
+            val saved = editor.commit()
+            if (saved) rescheduleAllActiveReminders()
+            saved
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun saveStringList(key: String, list: List<String>) {
+        val array = JSONArray()
+        list.forEach { array.put(it) }
+        prefs.edit().putString(key, array.toString()).apply()
+    }
+
+    fun loadStringList(key: String, defaultItems: List<String>): List<String> {
+        val raw = prefs.getString(key, null) ?: return defaultItems
+        return try {
+            val array = JSONArray(raw)
+            List(array.length()) { i -> array.getString(i) }
+        } catch (_: Exception) {
+            defaultItems
+        }
+    }
+
+    fun saveCheckList(key: String, list: List<CheckItem>) {
+        val array = JSONArray()
+        list.forEach { item ->
+            val obj = JSONObject().apply {
+                put("id", item.id)
+                put("text", item.text)
+                put("isDone", item.isDone)
+                put("tag", item.tag)
+                put("reminderTime", item.reminderTime)
+                put("recurrenceCode", item.recurrenceCode)
+            }
+            array.put(obj)
+        }
+        prefs.edit().putString(key, array.toString()).apply()
+    }
+
+    fun loadCheckList(key: String, defaultItems: List<CheckItem>): List<CheckItem> {
+        val raw = prefs.getString(key, null) ?: return defaultItems
+        return try {
+            val array = JSONArray(raw)
+            List(array.length()) { i ->
+                val obj = array.getJSONObject(i)
+                CheckItem(
+                    id = obj.optLong("id", System.nanoTime() + i),
+                    text = obj.getString("text"),
+                    isDone = obj.optBoolean("isDone", false),
+                    tag = obj.optString("tag", ""),
+                    reminderTime = obj.optString("reminderTime", ""),
+                    recurrenceCode = obj.optString("recurrenceCode", "")
+                )
+            }
+        } catch (_: Exception) {
+            defaultItems
+        }
+    }
+
+    fun saveMedications(list: List<MedicationReminderItem>) {
+        val array = JSONArray()
+        list.forEach { med ->
+            val takenArr = JSONArray()
+            med.takenDates.forEach { takenArr.put(it) }
+            val obj = JSONObject().apply {
+                put("id", med.id)
+                put("name", med.name)
+                put("dosageOrNote", med.dosageOrNote)
+                put("hour", med.hour)
+                put("minute", med.minute)
+                put("isActive", med.isActive)
+                put("takenDates", takenArr)
+            }
+            array.put(obj)
+        }
+        prefs.edit().putString("medication_reminders_v1", array.toString()).apply()
+    }
+
+    fun loadMedications(defaultItems: List<MedicationReminderItem>): List<MedicationReminderItem> {
+        val raw = prefs.getString("medication_reminders_v1", null) ?: return defaultItems
+        return try {
+            val array = JSONArray(raw)
+            List(array.length()) { i ->
+                val obj = array.getJSONObject(i)
+                val takenJson = obj.optJSONArray("takenDates") ?: JSONArray()
+                val takenState = mutableStateListOf<String>()
+                for (t in 0 until takenJson.length()) takenState.add(takenJson.getString(t))
+                MedicationReminderItem(
+                    id = obj.optLong("id", System.nanoTime() + i),
+                    name = obj.getString("name"),
+                    dosageOrNote = obj.optString("dosageOrNote", ""),
+                    hour = obj.getInt("hour"),
+                    minute = obj.getInt("minute"),
+                    isActive = obj.optBoolean("isActive", true),
+                    takenDates = takenState
+                )
+            }
+        } catch (_: Exception) {
+            defaultItems
+        }
+    }
+
+    fun hasDailyTasksForDate(date: LocalDate): Boolean {
+        val raw = prefs.getString("daily_tasks_$date", null) ?: return false
+        return try {
+            JSONArray(raw).length() > 0
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun countTasksInMonth(yearMonth: YearMonth): Int {
+        var total = 0
+        for (day in 1..yearMonth.lengthOfMonth()) {
+            val date = yearMonth.atDay(day)
+            val raw = prefs.getString("daily_tasks_$date", null) ?: continue
+            total += runCatching { JSONArray(raw).length() }.getOrDefault(0)
+        }
+        return total
+    }
+
+    fun saveBills(key: String, list: List<FixedBillItem>) {
+        val array = JSONArray()
+        list.forEach { bill ->
+            val obj = JSONObject().apply {
+                put("id", bill.id)
+                put("title", bill.title)
+                put("amount", bill.amount)
+                put("dueDay", bill.dueDay)
+                put("isPaid", bill.isPaid)
+            }
+            array.put(obj)
+        }
+        prefs.edit().putString(key, array.toString()).apply()
+    }
+
+    fun loadBills(key: String, defaultItems: List<FixedBillItem>): List<FixedBillItem> {
+        val raw = prefs.getString(key, null) ?: return defaultItems
+        return try {
+            val array = JSONArray(raw)
+            List(array.length()) { i ->
+                val obj = array.getJSONObject(i)
+                FixedBillItem(
+                    id = obj.optLong("id", System.nanoTime() + i),
+                    title = obj.getString("title"),
+                    amount = obj.optDouble("amount", 0.0),
+                    dueDay = obj.optString("dueDay", ""),
+                    isPaid = obj.optBoolean("isPaid", false)
+                )
+            }
+        } catch (_: Exception) {
+            defaultItems
+        }
+    }
+
+    fun saveMemories(year: Int, list: List<MonthlyMemoryItem>) {
+        val array = JSONArray()
+        list.forEach { item ->
+            val obj = JSONObject().apply {
+                put("monthValue", item.monthValue)
+                put("highlight", item.highlight)
+            }
+            array.put(obj)
+        }
+        prefs.edit().putString("annual_memories_$year", array.toString()).apply()
+    }
+
+    fun loadMemories(year: Int): List<MonthlyMemoryItem> {
+        val raw = prefs.getString("annual_memories_$year", null) ?: return emptyList()
+        return try {
+            val array = JSONArray(raw)
+            List(array.length()) { i ->
+                val obj = array.getJSONObject(i)
+                MonthlyMemoryItem(
+                    monthValue = obj.getInt("monthValue"),
+                    highlight = obj.getString("highlight")
+                )
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    fun saveHabits(list: List<HabitItem>) {
+        val array = JSONArray()
+        list.forEach { habit ->
+            val datesArray = JSONArray()
+            habit.completedDates.forEach { datesArray.put(it) }
+            val obj = JSONObject().apply {
+                put("id", habit.id)
+                put("name", habit.name)
+                put("completedDates", datesArray)
+            }
+            array.put(obj)
+        }
+        prefs.edit().putString("habits_list_v2", array.toString()).apply()
+    }
+
+    fun loadHabits(defaultItems: List<HabitItem>): List<HabitItem> {
+        val raw = prefs.getString("habits_list_v2", null) ?: return defaultItems
+        return try {
+            val array = JSONArray(raw)
+            List(array.length()) { i ->
+                val obj = array.getJSONObject(i)
+                val datesJson = obj.optJSONArray("completedDates") ?: JSONArray()
+                val stateDates = mutableStateListOf<String>()
+                for (d in 0 until datesJson.length()) stateDates.add(datesJson.getString(d))
+                HabitItem(
+                    id = obj.optLong("id", System.nanoTime() + i),
+                    name = obj.getString("name"),
+                    completedDates = stateDates
+                )
+            }
+        } catch (_: Exception) {
+            defaultItems
+        }
+    }
+
+    fun saveMoods(list: List<MoodEntry>) {
+        val array = JSONArray()
+        list.forEach { entry ->
+            val spansArr = JSONArray()
+            entry.spans.forEach { sp ->
+                val sObj = JSONObject().apply {
+                    put("start", sp.start)
+                    put("end", sp.end)
+                    put("bold", sp.bold)
+                    put("italic", sp.italic)
+                    put("underline", sp.underline)
+                    put("strikethrough", sp.strikethrough)
+                    if (sp.textColorArgb != null) put("textColorArgb", sp.textColorArgb)
+                    if (sp.highlightColorArgb != null) put("highlightColorArgb", sp.highlightColorArgb)
+                }
+                spansArr.put(sObj)
+            }
+            val photosArr = JSONArray()
+            entry.photoPaths.forEach { photosArr.put(it) }
+            val obj = JSONObject().apply {
+                put("id", entry.id)
+                put("isoDate", entry.isoDate)
+                put("displayDate", entry.displayDate)
+                put("moodEmoji", entry.moodEmoji)
+                put("moodLabel", entry.moodLabel)
+                put("title", entry.title)
+                put("note", entry.note)
+                put("spans", spansArr)
+                put("photoPaths", photosArr)
+                put("cardBgArgb", entry.cardBgArgb)
+            }
+            array.put(obj)
+        }
+        prefs.edit().putString("mood_entries_v2", array.toString()).apply()
+    }
+
+    fun loadMoods(defaultItems: List<MoodEntry>): List<MoodEntry> {
+        val raw = prefs.getString("mood_entries_v2", null) ?: return defaultItems
+        return try {
+            val array = JSONArray(raw)
+            List(array.length()) { i ->
+                val obj = array.getJSONObject(i)
+                val spansJson = obj.optJSONArray("spans") ?: JSONArray()
+                val parsedSpans = List(spansJson.length()) { sIdx ->
+                    val sObj = spansJson.getJSONObject(sIdx)
+                    RichSpanData(
+                        start = sObj.getInt("start"),
+                        end = sObj.getInt("end"),
+                        bold = sObj.optBoolean("bold", false),
+                        italic = sObj.optBoolean("italic", false),
+                        underline = sObj.optBoolean("underline", false),
+                        strikethrough = sObj.optBoolean("strikethrough", false),
+                        textColorArgb = if (sObj.has("textColorArgb")) sObj.getInt("textColorArgb") else null,
+                        highlightColorArgb = if (sObj.has("highlightColorArgb")) sObj.getInt("highlightColorArgb") else null
+                    )
+                }
+                val photosJson = obj.optJSONArray("photoPaths") ?: JSONArray()
+                val parsedPhotos = List(photosJson.length()) { pIdx -> photosJson.getString(pIdx) }
+                MoodEntry(
+                    id = obj.optLong("id", System.nanoTime() + i),
+                    isoDate = obj.optString("isoDate", LocalDate.now().toString()),
+                    displayDate = obj.optString("displayDate", obj.optString("date", "")),
+                    moodEmoji = obj.getString("moodEmoji"),
+                    moodLabel = obj.getString("moodLabel"),
+                    title = obj.optString("title", ""),
+                    note = obj.getString("note"),
+                    spans = parsedSpans,
+                    photoPaths = parsedPhotos,
+                    cardBgArgb = obj.optInt("cardBgArgb", 0xFFFFFFFF.toInt())
+                )
+            }
+        } catch (_: Exception) {
+            defaultItems
+        }
+    }
+
+    fun saveNotes(list: List<NoteItem>) {
+        val array = JSONArray()
+        list.forEach { note ->
+            val obj = JSONObject().apply {
+                put("id", note.id)
+                put("title", note.title)
+                put("content", note.content)
+                put("date", note.date)
+                put("category", note.category)
+            }
+            array.put(obj)
+        }
+        prefs.edit().putString("notes_list_v2", array.toString()).apply()
+    }
+
+    fun loadNotes(defaultItems: List<NoteItem>): List<NoteItem> {
+        val raw = prefs.getString("notes_list_v2", null) ?: return defaultItems
+        return try {
+            val array = JSONArray(raw)
+            List(array.length()) { i ->
+                val obj = array.getJSONObject(i)
+                NoteItem(
+                    id = obj.optLong("id", System.nanoTime() + i),
+                    title = obj.getString("title"),
+                    content = obj.getString("content"),
+                    date = obj.getString("date"),
+                    category = obj.optString("category", "Geral")
+                )
+            }
+        } catch (_: Exception) {
+            defaultItems
+        }
+    }
+
+    fun savePeriodDays(days: Set<String>) {
+        prefs.edit().putStringSet("menstrual_days", days).apply()
+    }
+
+    fun loadPeriodDays(): Set<String> = prefs.getStringSet("menstrual_days", emptySet()) ?: emptySet()
+
+    fun saveCycleDayLogs(logsMap: Map<String, CycleDayLog>) {
+        val root = JSONObject()
+        logsMap.forEach { (isoDate, log) ->
+            if (log.hasAnyDetail()) {
+                val pmsArr = JSONArray()
+                log.pmsSymptoms.forEach { pmsArr.put(it) }
+                val obj = JSONObject().apply {
+                    put("isoDate", log.isoDate)
+                    put("flowIntensity", log.flowIntensity)
+                    put("cervicalMucus", log.cervicalMucus)
+                    put("pmsSymptoms", pmsArr)
+                    put("hadSex", log.hadSex)
+                    if (log.usedCondom != null) put("usedCondom", log.usedCondom)
+                    put("notes", log.notes)
+                }
+                root.put(isoDate, obj)
+            }
+        }
+        prefs.edit().putString("menstrual_cycle_logs_v1", root.toString()).apply()
+    }
+
+    fun loadCycleDayLogs(): Map<String, CycleDayLog> {
+        val raw = prefs.getString("menstrual_cycle_logs_v1", null) ?: return emptyMap()
+        return try {
+            val root = JSONObject(raw)
+            val result = mutableMapOf<String, CycleDayLog>()
+            val keys = root.keys()
+            while (keys.hasNext()) {
+                val key = keys.next()
+                val obj = root.getJSONObject(key)
+                val pmsJson = obj.optJSONArray("pmsSymptoms") ?: JSONArray()
+                val pmsList = List(pmsJson.length()) { idx -> pmsJson.getString(idx) }
+                val condomVal = if (obj.has("usedCondom")) obj.getBoolean("usedCondom") else null
+                result[key] = CycleDayLog(
+                    isoDate = obj.optString("isoDate", key),
+                    flowIntensity = obj.optString("flowIntensity", ""),
+                    cervicalMucus = obj.optString("cervicalMucus", ""),
+                    pmsSymptoms = pmsList,
+                    hadSex = obj.optBoolean("hadSex", false),
+                    usedCondom = condomVal,
+                    notes = obj.optString("notes", "")
+                )
+            }
+            result
+        } catch (_: Exception) {
+            emptyMap()
+        }
+    }
+}
