@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Meu Planner</string>
+    <string name="shortcut_task_short">Nova Tarefa</string>
+    <string name="shortcut_task_long">Adicionar tarefa para hoje</string>
+    <string name="shortcut_diary_short">Escrever Diário</string>
+    <string name="shortcut_diary_long">Registrar momento no diário</string>
+    <string name="shortcut_cycle_short">Ciclo &amp; Mês</string>
+    <string name="shortcut_cycle_long">Abrir calendário mensal e ciclo</string>
+</resources>
