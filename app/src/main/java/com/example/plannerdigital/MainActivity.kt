@@ -1117,17 +1117,36 @@ class PlannerStorage(private val context: Context) {
 
     fun searchAll(
         query: String,
+        selectedDate: LocalDate,
         undatedTasks: List<CheckItem>,
         workTasks: List<CheckItem>,
         homeRoutines: List<CheckItem>,
         shoppingList: List<CheckItem>,
         notesList: List<NoteItem>,
         moodEntries: List<MoodEntry>,
-        medications: List<MedicationReminderItem>
+        medications: List<MedicationReminderItem>,
+        habits: List<HabitItem>
     ): List<GlobalSearchResult> {
         val q = query.trim().lowercase()
         if (q.length < 2) return emptyList()
         val results = mutableListOf<GlobalSearchResult>()
+        val selectedIso = selectedDate.toString()
+        val formattedSelectedDay = selectedDate.format(DateTimeFormatter.ofPattern("dd/MM"))
+
+        // 0. Hábitos do dia
+        habits.filter { it.name.lowercase().contains(q) }.forEach { habit ->
+            val isDoneToday = habit.completedDates.contains(selectedIso)
+            results.add(
+                GlobalSearchResult(
+                    categoryLabel = "Hábito ($formattedSelectedDay)",
+                    title = habit.name,
+                    subtitle = if (isDoneToday) "Concluído neste dia" else "Pendente neste dia",
+                    badgeColor = HabitDotGreen,
+                    targetDate = selectedDate,
+                    targetSection = PlannerSection.HABITOS
+                )
+            )
+        }
 
         // 1. Tarefas com data salvas
         prefs.all.keys.filter { it.startsWith("daily_tasks_") }.sortedDescending().forEach { key ->
@@ -1998,16 +2017,18 @@ fun PlannerMainScreen(
     // ==================== DIALOG DE BUSCA GLOBAL ====================
     if (showSearchDialog) {
         var searchQuery by remember { mutableStateOf("") }
-        val results = remember(searchQuery) {
+        val results = remember(searchQuery, selectedDate) {
             storage.searchAll(
                 query = searchQuery,
+                selectedDate = selectedDate,
                 undatedTasks = undatedTasks,
                 workTasks = workTasks,
                 homeRoutines = homeRoutines,
                 shoppingList = shoppingList,
                 notesList = notesList,
                 moodEntries = moodEntries,
-                medications = medicationReminders
+                medications = medicationReminders,
+                habits = habits
             )
         }
 
@@ -2041,7 +2062,7 @@ fun PlannerMainScreen(
                     OutlinedTextField(
                         value = searchQuery,
                         onValueChange = { searchQuery = it },
-                        placeholder = { Text("Tarefas, diário, notas, compras, remédios...", fontSize = 13.sp) },
+                        placeholder = { Text("Tarefas, hábitos, diário, notas, compras...", fontSize = 13.sp) },
                         leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null, tint = RosePrimary) },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
@@ -7028,12 +7049,10 @@ fun LazyListScope.habitTrackerItems(
                     }
                 }
 
-                Spacer(modifier = Modifier.height(6.dp))
+                Spacer(modifier = Modifier.height(8.dp))
+
                 LinearProgressIndicator(
-                    progress = {
-                        if (consistencyMode == HabitConsistencyMode.SEMANAL) doneInWeek / 7f
-                        else doneInMonth.toFloat() / daysInMonth.toFloat()
-                    },
+                    progress = { progressPercent / 100f },
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(6.dp)
@@ -7041,7 +7060,8 @@ fun LazyListScope.habitTrackerItems(
                     color = SageAccent,
                     trackColor = SageLight
                 )
-                Spacer(modifier = Modifier.height(10.dp))
+
+                Spacer(modifier = Modifier.height(12.dp))
 
                 if (consistencyMode == HabitConsistencyMode.SEMANAL) {
                     Row(
@@ -7052,12 +7072,19 @@ fun LazyListScope.habitTrackerItems(
                             val iso = date.toString()
                             val isChecked = habit.completedDates.contains(iso)
                             val isSelectedDay = date == selectedDate
-                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                modifier = Modifier.clickable {
+                                    if (isChecked) habit.completedDates.remove(iso)
+                                    else habit.completedDates.add(iso)
+                                    onHabitsChanged()
+                                }
+                            ) {
                                 Text(
                                     text = weekLabels[idx],
                                     fontSize = 11.sp,
                                     fontWeight = if (isSelectedDay) FontWeight.Bold else FontWeight.Normal,
-                                    color = if (isSelectedDay) RosePrimary else TextMuted
+                                    color = if (isSelectedDay) SageAccent else TextMuted
                                 )
                                 Spacer(modifier = Modifier.height(4.dp))
                                 Box(
@@ -7065,60 +7092,70 @@ fun LazyListScope.habitTrackerItems(
                                         .size(34.dp)
                                         .clip(CircleShape)
                                         .background(if (isChecked) SageAccent else SageLight)
-                                        .border(if (isSelectedDay) 1.5.dp else 0.dp, RosePrimary, CircleShape)
-                                        .clickable {
-                                            if (isChecked) habit.completedDates.remove(iso)
-                                            else habit.completedDates.add(iso)
-                                            onHabitsChanged()
-                                        },
+                                        .border(
+                                            width = if (isSelectedDay) 1.5.dp else 0.dp,
+                                            color = if (isSelectedDay) TextDark else Color.Transparent,
+                                            shape = CircleShape
+                                        ),
                                     contentAlignment = Alignment.Center
                                 ) {
                                     if (isChecked) {
                                         Icon(Icons.Rounded.Check, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
                                     } else {
-                                        Text(text = date.dayOfMonth.toString(), fontSize = 11.sp, color = TextDark)
+                                        Text(
+                                            text = date.dayOfMonth.toString(),
+                                            fontSize = 11.sp,
+                                            color = TextDark
+                                        )
                                     }
                                 }
                             }
                         }
                     }
                 } else {
-                    val monthChunks = (1..daysInMonth).chunked(7)
+                    val monthWeeks = (1..daysInMonth).toList().chunked(7)
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        monthChunks.forEach { dayRow ->
+                        monthWeeks.forEach { weekDaysList ->
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
-                                dayRow.forEach { dayNum ->
-                                    val cellDate = yearMonth.atDay(dayNum)
-                                    val iso = cellDate.toString()
-                                    val isChecked = habit.completedDates.contains(iso)
-                                    val isSelectedDay = cellDate == selectedDate
-                                    Box(
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .aspectRatio(1f)
-                                            .clip(CircleShape)
-                                            .background(if (isChecked) SageAccent else SageLight)
-                                            .border(if (isSelectedDay) 1.5.dp else 0.dp, RosePrimary, CircleShape)
-                                            .clickable {
-                                                if (isChecked) habit.completedDates.remove(iso)
-                                                else habit.completedDates.add(iso)
-                                                onHabitsChanged()
-                                            },
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Text(
-                                            text = dayNum.toString(),
-                                            fontSize = 11.sp,
-                                            fontWeight = if (isChecked || isSelectedDay) FontWeight.Bold else FontWeight.Normal,
-                                            color = if (isChecked) Color.White else TextDark
-                                        )
+                                for (i in 0 until 7) {
+                                    val dayNum = weekDaysList.getOrNull(i)
+                                    if (dayNum != null) {
+                                        val cellDate = yearMonth.atDay(dayNum)
+                                        val iso = cellDate.toString()
+                                        val isChecked = habit.completedDates.contains(iso)
+                                        val isSelectedDay = cellDate == selectedDate
+
+                                        Box(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .aspectRatio(1f)
+                                                .clip(RoundedCornerShape(10.dp))
+                                                .background(if (isChecked) SageAccent else SageLight)
+                                                .border(
+                                                    width = if (isSelectedDay) 1.5.dp else 0.dp,
+                                                    color = if (isSelectedDay) TextDark else Color.Transparent,
+                                                    shape = RoundedCornerShape(10.dp)
+                                                )
+                                                .clickable {
+                                                    if (isChecked) habit.completedDates.remove(iso)
+                                                    else habit.completedDates.add(iso)
+                                                    onHabitsChanged()
+                                                },
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Text(
+                                                text = dayNum.toString(),
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = if (isChecked) Color.White else TextDark
+                                            )
+                                        }
+                                    } else {
+                                        Spacer(modifier = Modifier.weight(1f))
                                     }
-                                }
-                                repeat(7 - dayRow.size) {
-                                    Spacer(modifier = Modifier.weight(1f))
                                 }
                             }
                         }
@@ -7145,14 +7182,14 @@ fun LazyListScope.notesItems(
     notes: MutableList<NoteItem>,
     onNotesChanged: () -> Unit
 ) {
-    val accentColor = Color(0xFF9C8E86)
+    val accent = Color(0xFF9C8E86)
     val filteredNotes = if (filterCategory == "Todas") notes.toList()
     else notes.filter { it.category.equals(filterCategory, ignoreCase = true) }
 
-    item(key = "notes_input_card") {
+    item(key = "notes_editor_card") {
         Card(
             modifier = Modifier.padding(horizontal = 16.dp),
-            shape = RoundedCornerShape(18.dp),
+            shape = RoundedCornerShape(20.dp),
             colors = CardDefaults.cardColors(containerColor = CardWhite),
             border = BorderStroke(1.dp, SandBeige)
         ) {
@@ -7167,7 +7204,7 @@ fun LazyListScope.notesItems(
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedContainerColor = BgCream,
                         unfocusedContainerColor = BgCream,
-                        focusedBorderColor = RosePrimary,
+                        focusedBorderColor = accent,
                         unfocusedBorderColor = SandBeige
                     )
                 )
@@ -7175,25 +7212,26 @@ fun LazyListScope.notesItems(
                 OutlinedTextField(
                     value = noteContent,
                     onValueChange = onNoteContentChange,
-                    placeholder = { Text("Escreva seus pensamentos, listas ou lembretes...", fontSize = 13.sp) },
+                    placeholder = { Text("Escreva seus lembretes ou ideias aqui...", fontSize = 13.sp) },
                     modifier = Modifier.fillMaxWidth(),
-                    minLines = 2,
+                    minLines = 3,
                     shape = RoundedCornerShape(12.dp),
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedContainerColor = BgCream,
                         unfocusedContainerColor = BgCream,
-                        focusedBorderColor = RosePrimary,
+                        focusedBorderColor = accent,
                         unfocusedBorderColor = SandBeige
                     )
                 )
-                Spacer(modifier = Modifier.height(8.dp))
+
+                Spacer(modifier = Modifier.height(10.dp))
                 Text("Categoria da nota:", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = TextMuted)
                 Spacer(modifier = Modifier.height(4.dp))
 
                 CategorySelectorRow(
                     categories = categories,
                     selectedCategory = selectedCategory,
-                    accentColor = accentColor,
+                    accentColor = accent,
                     onSelectCategory = onSelectCategory,
                     onOpenNewCategoryDialog = onOpenNewCategoryDialog,
                     onDeleteCategory = onDeleteCategory
@@ -7217,7 +7255,7 @@ fun LazyListScope.notesItems(
                         }
                     },
                     modifier = Modifier.align(Alignment.End),
-                    colors = ButtonDefaults.buttonColors(containerColor = RosePrimary),
+                    colors = ButtonDefaults.buttonColors(containerColor = accent),
                     shape = RoundedCornerShape(12.dp)
                 ) {
                     Text("Adicionar Nota")
@@ -7241,7 +7279,7 @@ fun LazyListScope.notesItems(
                 shape = RoundedCornerShape(12.dp),
                 colors = FilterChipDefaults.filterChipColors(
                     containerColor = CardWhite,
-                    selectedContainerColor = accentColor,
+                    selectedContainerColor = accent,
                     selectedLabelColor = Color.White
                 )
             )
@@ -7254,7 +7292,7 @@ fun LazyListScope.notesItems(
                     shape = RoundedCornerShape(12.dp),
                     colors = FilterChipDefaults.filterChipColors(
                         containerColor = CardWhite,
-                        selectedContainerColor = accentColor,
+                        selectedContainerColor = accent,
                         selectedLabelColor = Color.White
                     )
                 )
@@ -7289,36 +7327,47 @@ fun LazyListScope.notesItems(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
-                        Text(text = note.title, fontWeight = FontWeight.Bold, fontSize = 15.sp, color = TextDark)
-                        Spacer(modifier = Modifier.width(8.dp))
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.weight(1f)
+                    ) {
                         Box(
                             modifier = Modifier
-                                .clip(RoundedCornerShape(6.dp))
-                                .background(accentColor.copy(alpha = 0.15f))
-                                .padding(horizontal = 7.dp, vertical = 2.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(accent.copy(alpha = 0.14f))
+                                .padding(horizontal = 8.dp, vertical = 2.dp)
                         ) {
-                            Text(text = note.category, fontSize = 10.sp, fontWeight = FontWeight.Bold, color = accentColor)
+                            Text(
+                                text = note.category,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = accent
+                            )
                         }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = note.title,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 15.sp,
+                            color = TextDark
+                        )
                     }
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(text = note.date, fontSize = 11.sp, color = RosePrimary, fontWeight = FontWeight.SemiBold)
-                        Spacer(modifier = Modifier.width(4.dp))
-                        IconButton(
-                            onClick = {
-                                notes.remove(note)
-                                onNotesChanged()
-                            },
-                            modifier = Modifier.size(24.dp)
-                        ) {
-                            Icon(Icons.Rounded.Close, contentDescription = "Remover nota", tint = TextMuted, modifier = Modifier.size(16.dp))
-                        }
+                    IconButton(
+                        onClick = {
+                            notes.remove(note)
+                            onNotesChanged()
+                        },
+                        modifier = Modifier.size(28.dp)
+                    ) {
+                        Icon(Icons.Rounded.Close, contentDescription = "Remover", tint = TextMuted, modifier = Modifier.size(16.dp))
                     }
                 }
                 if (note.content.isNotEmpty()) {
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(text = note.content, fontSize = 13.sp, color = TextMuted)
                 }
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(text = "Criada em ${note.date}", fontSize = 10.sp, color = RosePrimary)
             }
         }
     }
@@ -7341,13 +7390,13 @@ fun CategorySelectorRow(
         verticalAlignment = Alignment.CenterVertically
     ) {
         categories.forEach { cat ->
-            val isSelected = selectedCategory.equals(cat, ignoreCase = true)
+            val isSelected = selectedCategory == cat
             Row(
                 modifier = Modifier
                     .clip(RoundedCornerShape(10.dp))
                     .background(if (isSelected) accentColor else BgCream)
                     .clickable { onSelectCategory(cat) }
-                    .padding(start = 10.dp, end = if (categories.size > 1) 6.dp else 10.dp, top = 6.dp, bottom = 6.dp),
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
@@ -7356,14 +7405,14 @@ fun CategorySelectorRow(
                     fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
                     color = if (isSelected) Color.White else TextDark
                 )
-                if (categories.size > 1) {
+                if (categories.size > 1 && isSelected) {
                     Spacer(modifier = Modifier.width(4.dp))
                     Icon(
                         imageVector = Icons.Rounded.Close,
-                        contentDescription = "Remover categoria",
-                        tint = if (isSelected) Color.White.copy(alpha = 0.85f) else TextMuted,
+                        contentDescription = "Excluir categoria",
+                        tint = Color.White,
                         modifier = Modifier
-                            .size(14.dp)
+                            .size(13.dp)
                             .clickable { onDeleteCategory(cat) }
                     )
                 }
@@ -7373,15 +7422,16 @@ fun CategorySelectorRow(
         Box(
             modifier = Modifier
                 .clip(RoundedCornerShape(10.dp))
-                .background(RoseLight)
+                .background(accentColor.copy(alpha = 0.14f))
                 .clickable { onOpenNewCategoryDialog() }
                 .padding(horizontal = 10.dp, vertical = 6.dp)
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Rounded.Add, contentDescription = "Criar categoria", tint = RosePrimary, modifier = Modifier.size(14.dp))
-                Spacer(modifier = Modifier.width(3.dp))
-                Text(text = "Nova", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = RosePrimary)
-            }
+            Text(
+                text = "+ Nova",
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold,
+                color = accentColor
+            )
         }
     }
 }
@@ -7399,7 +7449,7 @@ fun NewCategoryDialog(
         onDismissRequest = onDismiss,
         containerColor = CardWhite,
         title = {
-            Text(text = title, fontWeight = FontWeight.Bold, fontSize = 17.sp, color = TextDark)
+            Text(text = title, fontWeight = FontWeight.Bold, fontSize = 16.sp, color = TextDark)
         },
         text = {
             OutlinedTextField(
@@ -7436,21 +7486,21 @@ fun SectionBanner(title: String, subtitle: String, accentColor: Color) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
+            .clip(RoundedCornerShape(18.dp))
             .background(accentColor.copy(alpha = 0.12f))
-            .padding(horizontal = 14.dp, vertical = 10.dp),
+            .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Box(
             modifier = Modifier
                 .width(4.dp)
-                .height(28.dp)
+                .height(32.dp)
                 .clip(CircleShape)
                 .background(accentColor)
         )
-        Spacer(modifier = Modifier.width(10.dp))
+        Spacer(modifier = Modifier.width(12.dp))
         Column {
-            Text(text = title, fontWeight = FontWeight.Bold, fontSize = 15.sp, color = TextDark)
+            Text(text = title, fontWeight = FontWeight.Bold, fontSize = 16.sp, color = TextDark)
             Text(text = subtitle, fontSize = 12.sp, color = TextMuted)
         }
     }
