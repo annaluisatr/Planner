@@ -129,7 +129,7 @@ enum class PlannerSection(
     COMPRAS(
         "Compras",
         "Lista de Compras",
-        "Mercado, farmácia e itens para reposição",
+        "Organize seus itens por categoria do mercado ou loja",
         Icons.Rounded.ShoppingBag,
         Color(0xFFD1889E)
     ),
@@ -143,7 +143,7 @@ enum class PlannerSection(
     NOTAS(
         "Notas",
         "Notas & Lembretes",
-        "Anote ideias soltas, listas rápidas e inspirações",
+        "Anote e organize suas ideias por categoria",
         Icons.Rounded.EditNote,
         Color(0xFF9C8E86)
     )
@@ -175,12 +175,29 @@ data class NoteItem(
     val id: Long = System.nanoTime(),
     val title: String,
     val content: String,
-    val date: String
+    val date: String,
+    val category: String = "Geral"
 )
 
 // ==================== PERSISTÊNCIA LOCAL ====================
 class PlannerStorage(context: Context) {
     private val prefs = context.getSharedPreferences("planner_digital_prefs", Context.MODE_PRIVATE)
+
+    fun saveStringList(key: String, list: List<String>) {
+        val array = JSONArray()
+        list.forEach { array.put(it) }
+        prefs.edit().putString(key, array.toString()).apply()
+    }
+
+    fun loadStringList(key: String, defaultItems: List<String>): List<String> {
+        val raw = prefs.getString(key, null) ?: return defaultItems
+        return try {
+            val array = JSONArray(raw)
+            List(array.length()) { i -> array.getString(i) }
+        } catch (_: Exception) {
+            defaultItems
+        }
+    }
 
     fun saveCheckList(key: String, list: List<CheckItem>) {
         val array = JSONArray()
@@ -295,14 +312,15 @@ class PlannerStorage(context: Context) {
                 put("title", note.title)
                 put("content", note.content)
                 put("date", note.date)
+                put("category", note.category)
             }
             array.put(obj)
         }
-        prefs.edit().putString("notes_list", array.toString()).apply()
+        prefs.edit().putString("notes_list_v2", array.toString()).apply()
     }
 
     fun loadNotes(defaultItems: List<NoteItem>): List<NoteItem> {
-        val raw = prefs.getString("notes_list", null) ?: return defaultItems
+        val raw = prefs.getString("notes_list_v2", null) ?: return defaultItems
         return try {
             val array = JSONArray(raw)
             List(array.length()) { i ->
@@ -311,7 +329,8 @@ class PlannerStorage(context: Context) {
                     id = obj.optLong("id", System.nanoTime() + i),
                     title = obj.getString("title"),
                     content = obj.getString("content"),
-                    date = obj.getString("date")
+                    date = obj.getString("date"),
+                    category = obj.optString("category", "Geral")
                 )
             }
         } catch (_: Exception) {
@@ -376,6 +395,18 @@ fun PlannerMainScreen() {
         }
     }
 
+    // Lista de Compras e suas categorias personalizáveis
+    val shoppingCategories = remember {
+        mutableStateListOf<String>().apply {
+            addAll(
+                storage.loadStringList(
+                    "shopping_categories",
+                    listOf("Hortifruti", "Limpeza", "Mercearia", "Padaria", "Farmácia")
+                )
+            )
+        }
+    }
+
     val shoppingList = remember {
         mutableStateListOf<CheckItem>().apply {
             addAll(
@@ -422,6 +453,18 @@ fun PlannerMainScreen() {
         }
     }
 
+    // Notas e suas categorias personalizáveis
+    val noteCategories = remember {
+        mutableStateListOf<String>().apply {
+            addAll(
+                storage.loadStringList(
+                    "note_categories",
+                    listOf("Geral", "Ideias", "Casa", "Receitas", "Lembretes")
+                )
+            )
+        }
+    }
+
     val notesList = remember {
         mutableStateListOf<NoteItem>().apply {
             addAll(
@@ -430,7 +473,8 @@ fun PlannerMainScreen() {
                         NoteItem(
                             title = "Ideias para o fim de semana",
                             content = "Passeio ao ar livre pela manhã e jantar especial em casa.",
-                            date = "Hoje"
+                            date = "Hoje",
+                            category = "Ideias"
                         )
                     )
                 )
@@ -531,12 +575,20 @@ fun PlannerMainScreen() {
                         onSaveHomeRoutines = { storage.saveCheckList("home_routines", homeRoutines) },
                         shoppingList = shoppingList,
                         onSaveShoppingList = { storage.saveCheckList("shopping_list", shoppingList) },
+                        shoppingCategories = shoppingCategories,
+                        onSaveShoppingCategories = {
+                            storage.saveStringList("shopping_categories", shoppingCategories)
+                        },
                         habits = habits,
                         onSaveHabits = { storage.saveHabits(habits) },
                         moodEntries = moodEntries,
                         onSaveMoods = { storage.saveMoods(moodEntries) },
                         notesList = notesList,
-                        onSaveNotes = { storage.saveNotes(notesList) }
+                        onSaveNotes = { storage.saveNotes(notesList) },
+                        noteCategories = noteCategories,
+                        onSaveNoteCategories = {
+                            storage.saveStringList("note_categories", noteCategories)
+                        }
                     )
                 }
             }
@@ -1070,12 +1122,16 @@ fun DailyView(
     onSaveHomeRoutines: () -> Unit,
     shoppingList: MutableList<CheckItem>,
     onSaveShoppingList: () -> Unit,
+    shoppingCategories: MutableList<String>,
+    onSaveShoppingCategories: () -> Unit,
     habits: MutableList<HabitItem>,
     onSaveHabits: () -> Unit,
     moodEntries: MutableList<MoodEntry>,
     onSaveMoods: () -> Unit,
     notesList: MutableList<NoteItem>,
-    onSaveNotes: () -> Unit
+    onSaveNotes: () -> Unit,
+    noteCategories: MutableList<String>,
+    onSaveNoteCategories: () -> Unit
 ) {
     val localePt = Locale("pt", "BR")
     val dayOfWeekName = selectedDate.dayOfWeek.getDisplayName(TextStyle.FULL, localePt)
@@ -1238,11 +1294,12 @@ fun DailyView(
                     onListChanged = onSaveHomeRoutines
                 )
 
-                PlannerSection.COMPRAS -> ChecklistSection(
-                    placeholder = "Adicionar item à lista...",
+                PlannerSection.COMPRAS -> CategorizedShoppingSection(
                     accentColor = Color(0xFFD1889E),
                     items = shoppingList,
-                    onListChanged = onSaveShoppingList
+                    onListChanged = onSaveShoppingList,
+                    categories = shoppingCategories,
+                    onCategoriesChanged = onSaveShoppingCategories
                 )
 
                 PlannerSection.HABITOS -> HabitTrackerSection(
@@ -1258,14 +1315,16 @@ fun DailyView(
 
                 PlannerSection.NOTAS -> NotesSection(
                     notes = notesList,
-                    onNotesChanged = onSaveNotes
+                    onNotesChanged = onSaveNotes,
+                    categories = noteCategories,
+                    onCategoriesChanged = onSaveNoteCategories
                 )
             }
         }
     }
 }
 
-// ==================== CHECKLIST ====================
+// ==================== CHECKLIST SIMPLES (TAREFAS, TRABALHO, CASA) ====================
 @Composable
 fun ChecklistSection(
     placeholder: String,
@@ -1356,6 +1415,261 @@ fun ChecklistSection(
                                 color = accentColor,
                                 fontWeight = FontWeight.SemiBold
                             )
+                        }
+                    }
+
+                    IconButton(onClick = {
+                        items.remove(item)
+                        onListChanged()
+                    }) {
+                        Icon(
+                            imageVector = Icons.Rounded.DeleteOutline,
+                            contentDescription = "Remover",
+                            tint = TextMuted,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ==================== LISTA DE COMPRAS COM CATEGORIAS PERSONALIZÁVEIS ====================
+@Composable
+fun CategorizedShoppingSection(
+    accentColor: Color,
+    items: MutableList<CheckItem>,
+    onListChanged: () -> Unit,
+    categories: MutableList<String>,
+    onCategoriesChanged: () -> Unit
+) {
+    var newText by remember { mutableStateOf("") }
+    var selectedCategoryForNew by remember {
+        mutableStateOf(categories.firstOrNull() ?: "Geral")
+    }
+    var filterCategory by remember { mutableStateOf("Todas") }
+    var showNewCategoryDialog by remember { mutableStateOf(false) }
+
+    if (showNewCategoryDialog) {
+        NewCategoryDialog(
+            title = "Nova Categoria de Compras",
+            placeholder = "Ex: Açougue, Bebidas, Padaria...",
+            accentColor = accentColor,
+            onDismiss = { showNewCategoryDialog = false },
+            onConfirm = { newCat ->
+                val formatted = newCat.trim().replaceFirstChar { it.uppercase() }
+                if (formatted.isNotEmpty() && categories.none { it.equals(formatted, ignoreCase = true) }) {
+                    categories.add(formatted)
+                    onCategoriesChanged()
+                }
+                selectedCategoryForNew = formatted
+                showNewCategoryDialog = false
+            }
+        )
+    }
+
+    val filteredItems = remember(items.toList(), filterCategory) {
+        if (filterCategory == "Todas") items.toList()
+        else items.filter { it.tag.equals(filterCategory, ignoreCase = true) }
+    }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+        contentPadding = PaddingValues(top = 4.dp, bottom = 28.dp)
+    ) {
+        // Cartão de inclusão com seletor e criador de categorias
+        item {
+            Card(
+                shape = RoundedCornerShape(18.dp),
+                colors = CardDefaults.cardColors(containerColor = CardWhite),
+                border = BorderStroke(1.dp, SandBeige)
+            ) {
+                Column(modifier = Modifier.padding(12.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedTextField(
+                            value = newText,
+                            onValueChange = { newText = it },
+                            placeholder = { Text("Adicionar item à lista...", fontSize = 13.sp, color = TextMuted) },
+                            modifier = Modifier.weight(1f),
+                            singleLine = true,
+                            shape = RoundedCornerShape(14.dp),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedContainerColor = BgCream,
+                                unfocusedContainerColor = BgCream,
+                                focusedBorderColor = accentColor,
+                                unfocusedBorderColor = SandBeige
+                            )
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        FilledIconButton(
+                            onClick = {
+                                if (newText.isNotBlank()) {
+                                    items.add(
+                                        0,
+                                        CheckItem(
+                                            text = newText.trim(),
+                                            tag = selectedCategoryForNew
+                                        )
+                                    )
+                                    newText = ""
+                                    onListChanged()
+                                }
+                            },
+                            modifier = Modifier.size(50.dp),
+                            shape = RoundedCornerShape(14.dp),
+                            colors = IconButtonDefaults.filledIconButtonColors(containerColor = accentColor)
+                        ) {
+                            Icon(Icons.Rounded.Add, contentDescription = "Adicionar", tint = Color.White)
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    Text(
+                        text = "Categoria do item:",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = TextMuted
+                    )
+
+                    Spacer(modifier = Modifier.height(4.dp))
+
+                    CategorySelectorRow(
+                        categories = categories,
+                        selectedCategory = selectedCategoryForNew,
+                        accentColor = accentColor,
+                        onSelectCategory = { selectedCategoryForNew = it },
+                        onOpenNewCategoryDialog = { showNewCategoryDialog = true },
+                        onDeleteCategory = { catToRemove ->
+                            if (categories.size > 1) {
+                                categories.remove(catToRemove)
+                                onCategoriesChanged()
+                                if (selectedCategoryForNew == catToRemove) {
+                                    selectedCategoryForNew = categories.first()
+                                }
+                                if (filterCategory == catToRemove) {
+                                    filterCategory = "Todas"
+                                }
+                            }
+                        }
+                    )
+                }
+            }
+        }
+
+        // Barra de filtro por categoria
+        item {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                FilterChip(
+                    selected = filterCategory == "Todas",
+                    onClick = { filterCategory = "Todas" },
+                    label = {
+                        Text(
+                            text = "Todas (${items.size})",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    },
+                    shape = RoundedCornerShape(12.dp),
+                    colors = FilterChipDefaults.filterChipColors(
+                        containerColor = CardWhite,
+                        selectedContainerColor = accentColor,
+                        selectedLabelColor = Color.White
+                    )
+                )
+
+                categories.forEach { cat ->
+                    val count = items.count { it.tag.equals(cat, ignoreCase = true) }
+                    FilterChip(
+                        selected = filterCategory == cat,
+                        onClick = { filterCategory = cat },
+                        label = {
+                            Text(
+                                text = "$cat ($count)",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        },
+                        shape = RoundedCornerShape(12.dp),
+                        colors = FilterChipDefaults.filterChipColors(
+                            containerColor = CardWhite,
+                            selectedContainerColor = accentColor,
+                            selectedLabelColor = Color.White
+                        )
+                    )
+                }
+            }
+        }
+
+        if (filteredItems.isEmpty()) {
+            item {
+                Text(
+                    text = "Nenhum item nesta categoria.",
+                    fontSize = 13.sp,
+                    color = TextMuted,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 18.dp)
+                )
+            }
+        }
+
+        items(filteredItems, key = { it.id }) { item ->
+            Card(
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = CardWhite),
+                border = BorderStroke(1.dp, SandBeige)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Checkbox(
+                        checked = item.isDone,
+                        onCheckedChange = { checked ->
+                            val idx = items.indexOf(item)
+                            if (idx >= 0) {
+                                items[idx] = item.copy(isDone = checked)
+                                onListChanged()
+                            }
+                        },
+                        colors = CheckboxDefaults.colors(checkedColor = accentColor)
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = item.text,
+                            fontSize = 14.sp,
+                            color = if (item.isDone) TextMuted else TextDark,
+                            textDecoration = if (item.isDone) TextDecoration.LineThrough else TextDecoration.None
+                        )
+                        if (item.tag.isNotEmpty()) {
+                            Spacer(modifier = Modifier.height(3.dp))
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(accentColor.copy(alpha = 0.14f))
+                                    .padding(horizontal = 8.dp, vertical = 2.dp)
+                            ) {
+                                Text(
+                                    text = item.tag,
+                                    fontSize = 11.sp,
+                                    color = accentColor,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
                         }
                     }
 
@@ -1729,14 +2043,45 @@ fun MoodDiarySection(
     }
 }
 
-// ==================== NOTAS RÁPIDAS ====================
+// ==================== NOTAS RÁPIDAS COM CATEGORIAS PERSONALIZÁVEIS ====================
 @Composable
 fun NotesSection(
     notes: MutableList<NoteItem>,
-    onNotesChanged: () -> Unit
+    onNotesChanged: () -> Unit,
+    categories: MutableList<String>,
+    onCategoriesChanged: () -> Unit
 ) {
+    val noteAccent = Color(0xFF9C8E86)
     var title by remember { mutableStateOf("") }
     var content by remember { mutableStateOf("") }
+    var selectedCategoryForNew by remember {
+        mutableStateOf(categories.firstOrNull() ?: "Geral")
+    }
+    var filterCategory by remember { mutableStateOf("Todas") }
+    var showNewCategoryDialog by remember { mutableStateOf(false) }
+
+    if (showNewCategoryDialog) {
+        NewCategoryDialog(
+            title = "Nova Categoria de Notas",
+            placeholder = "Ex: Estudos, Viagem, Livros...",
+            accentColor = noteAccent,
+            onDismiss = { showNewCategoryDialog = false },
+            onConfirm = { newCat ->
+                val formatted = newCat.trim().replaceFirstChar { it.uppercase() }
+                if (formatted.isNotEmpty() && categories.none { it.equals(formatted, ignoreCase = true) }) {
+                    categories.add(formatted)
+                    onCategoriesChanged()
+                }
+                selectedCategoryForNew = formatted
+                showNewCategoryDialog = false
+            }
+        )
+    }
+
+    val filteredNotes = remember(notes.toList(), filterCategory) {
+        if (filterCategory == "Todas") notes.toList()
+        else notes.filter { it.category.equals(filterCategory, ignoreCase = true) }
+    }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -1759,7 +2104,7 @@ fun NotesSection(
                         singleLine = true,
                         shape = RoundedCornerShape(12.dp),
                         colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = RosePrimary,
+                            focusedBorderColor = noteAccent,
                             unfocusedBorderColor = SandBeige
                         )
                     )
@@ -1772,11 +2117,42 @@ fun NotesSection(
                         minLines = 2,
                         shape = RoundedCornerShape(12.dp),
                         colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = RosePrimary,
+                            focusedBorderColor = noteAccent,
                             unfocusedBorderColor = SandBeige
                         )
                     )
-                    Spacer(modifier = Modifier.height(8.dp))
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    Text(
+                        text = "Categoria da nota:",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = TextMuted
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+
+                    CategorySelectorRow(
+                        categories = categories,
+                        selectedCategory = selectedCategoryForNew,
+                        accentColor = noteAccent,
+                        onSelectCategory = { selectedCategoryForNew = it },
+                        onOpenNewCategoryDialog = { showNewCategoryDialog = true },
+                        onDeleteCategory = { catToRemove ->
+                            if (categories.size > 1) {
+                                categories.remove(catToRemove)
+                                onCategoriesChanged()
+                                if (selectedCategoryForNew == catToRemove) {
+                                    selectedCategoryForNew = categories.first()
+                                }
+                                if (filterCategory == catToRemove) {
+                                    filterCategory = "Todas"
+                                }
+                            }
+                        }
+                    )
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
                     Button(
                         onClick = {
                             if (title.isNotBlank() || content.isNotBlank()) {
@@ -1785,7 +2161,8 @@ fun NotesSection(
                                     NoteItem(
                                         title = title.ifBlank { "Nota rápida" },
                                         content = content.trim(),
-                                        date = LocalDate.now().format(DateTimeFormatter.ofPattern("dd/MM"))
+                                        date = LocalDate.now().format(DateTimeFormatter.ofPattern("dd/MM")),
+                                        category = selectedCategoryForNew
                                     )
                                 )
                                 title = ""
@@ -1794,7 +2171,7 @@ fun NotesSection(
                             }
                         },
                         modifier = Modifier.align(Alignment.End),
-                        colors = ButtonDefaults.buttonColors(containerColor = RosePrimary),
+                        colors = ButtonDefaults.buttonColors(containerColor = noteAccent),
                         shape = RoundedCornerShape(12.dp)
                     ) {
                         Text("Guardar nota")
@@ -1803,7 +2180,70 @@ fun NotesSection(
             }
         }
 
-        items(notes, key = { it.id }) { note ->
+        // Barra de filtro por categoria das notas
+        item {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                FilterChip(
+                    selected = filterCategory == "Todas",
+                    onClick = { filterCategory = "Todas" },
+                    label = {
+                        Text(
+                            text = "Todas (${notes.size})",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    },
+                    shape = RoundedCornerShape(12.dp),
+                    colors = FilterChipDefaults.filterChipColors(
+                        containerColor = CardWhite,
+                        selectedContainerColor = noteAccent,
+                        selectedLabelColor = Color.White
+                    )
+                )
+
+                categories.forEach { cat ->
+                    val count = notes.count { it.category.equals(cat, ignoreCase = true) }
+                    FilterChip(
+                        selected = filterCategory == cat,
+                        onClick = { filterCategory = cat },
+                        label = {
+                            Text(
+                                text = "$cat ($count)",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        },
+                        shape = RoundedCornerShape(12.dp),
+                        colors = FilterChipDefaults.filterChipColors(
+                            containerColor = CardWhite,
+                            selectedContainerColor = noteAccent,
+                            selectedLabelColor = Color.White
+                        )
+                    )
+                }
+            }
+        }
+
+        if (filteredNotes.isEmpty()) {
+            item {
+                Text(
+                    text = "Nenhuma nota nesta categoria.",
+                    fontSize = 13.sp,
+                    color = TextMuted,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 18.dp)
+                )
+            }
+        }
+
+        items(filteredNotes, key = { it.id }) { note ->
             Card(
                 shape = RoundedCornerShape(16.dp),
                 colors = CardDefaults.cardColors(containerColor = CardWhite),
@@ -1815,15 +2255,33 @@ fun NotesSection(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(
-                            text = note.title,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 15.sp,
-                            color = TextDark,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f)
-                        )
+                        Row(
+                            modifier = Modifier.weight(1f),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(noteAccent.copy(alpha = 0.14f))
+                                    .padding(horizontal = 8.dp, vertical = 2.dp)
+                            ) {
+                                Text(
+                                    text = note.category,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = noteAccent
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = note.title,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 15.sp,
+                                color = TextDark,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                         IconButton(
                             onClick = {
                                 notes.remove(note)
@@ -1839,7 +2297,7 @@ fun NotesSection(
                             )
                         }
                     }
-                    Spacer(modifier = Modifier.height(4.dp))
+                    Spacer(modifier = Modifier.height(6.dp))
                     Text(text = note.content, fontSize = 13.sp, color = TextDark)
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(text = note.date, fontSize = 11.sp, color = TextMuted)
@@ -1847,6 +2305,141 @@ fun NotesSection(
             }
         }
     }
+}
+
+// ==================== COMPONENTES REUTILIZÁVEIS DE CATEGORIA ====================
+@Composable
+fun CategorySelectorRow(
+    categories: List<String>,
+    selectedCategory: String,
+    accentColor: Color,
+    onSelectCategory: (String) -> Unit,
+    onOpenNewCategoryDialog: () -> Unit,
+    onDeleteCategory: (String) -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        categories.forEach { category ->
+            val isSelected = category.equals(selectedCategory, ignoreCase = true)
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(if (isSelected) accentColor else BgCream)
+                    .border(
+                        1.dp,
+                        if (isSelected) accentColor else SandBeige,
+                        RoundedCornerShape(10.dp)
+                    )
+                    .clickable { onSelectCategory(category) }
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = category,
+                    fontSize = 12.sp,
+                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                    color = if (isSelected) Color.White else TextDark
+                )
+                if (categories.size > 1) {
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "Remover categoria $category",
+                        tint = if (isSelected) Color.White.copy(alpha = 0.85f) else TextMuted,
+                        modifier = Modifier
+                            .size(13.dp)
+                            .clickable { onDeleteCategory(category) }
+                    )
+                }
+            }
+        }
+
+        // Botão "+ Nova" para criar nova categoria
+        Row(
+            modifier = Modifier
+                .clip(RoundedCornerShape(10.dp))
+                .background(accentColor.copy(alpha = 0.12f))
+                .border(1.dp, accentColor, RoundedCornerShape(10.dp))
+                .clickable { onOpenNewCategoryDialog() }
+                .padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Add,
+                contentDescription = "Nova categoria",
+                tint = accentColor,
+                modifier = Modifier.size(14.dp)
+            )
+            Spacer(modifier = Modifier.width(3.dp))
+            Text(
+                text = "Nova",
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold,
+                color = accentColor
+            )
+        }
+    }
+}
+
+@Composable
+fun NewCategoryDialog(
+    title: String,
+    placeholder: String,
+    accentColor: Color,
+    onDismiss: () -> Unit,
+    onConfirm: (String) -> Unit
+) {
+    var categoryName by remember { mutableStateOf("") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = CardWhite,
+        title = {
+            Text(
+                text = title,
+                fontWeight = FontWeight.Bold,
+                fontSize = 17.sp,
+                color = TextDark
+            )
+        },
+        text = {
+            OutlinedTextField(
+                value = categoryName,
+                onValueChange = { categoryName = it },
+                placeholder = { Text(placeholder, fontSize = 13.sp) },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = accentColor,
+                    unfocusedBorderColor = SandBeige
+                )
+            )
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    if (categoryName.isNotBlank()) {
+                        onConfirm(categoryName)
+                    }
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = accentColor),
+                shape = RoundedCornerShape(10.dp)
+            ) {
+                Text("Criar")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancelar", color = TextMuted)
+            }
+        }
+    )
 }
 
 @Composable
