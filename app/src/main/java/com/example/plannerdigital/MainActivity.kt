@@ -11,16 +11,21 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.util.Base64
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -34,6 +39,7 @@ import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
@@ -42,20 +48,32 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
 import java.time.DayOfWeek
 import java.time.LocalDate
 import java.time.LocalDateTime
@@ -84,7 +102,8 @@ val TodayAmber = Color(0xFFD97706)       // Âmbar / Dourado (Dia atual - Hoje)
 val TodaySoftBg = Color(0xFFFEF3C7)
 val TaskDotBlue = Color(0xFF2563EB)      // Azul safira (Bolinha de Tarefas)
 val HabitDotGreen = Color(0xFF16A34A)    // Verde esmeralda (Bolinha de Hábitos)
-val MoodDotViolet = Color(0xFF7C3AED)    // Roxo violeta profundo (Bolinha de Humor)
+val MoodDotViolet = Color(0xFF7C3AED)    // Roxo violeta profundo (Bolinha de Diário)
+val CycleLogPink = Color(0xFFDB2777)     // Rosa magenta (Registro de ciclo / relação / muco / TPM)
 
 val SageAccent = Color(0xFF8FA893)
 val SageLight = Color(0xFFE9F0EA)
@@ -287,7 +306,6 @@ enum class PlannerViewMode(val label: String, val icon: ImageVector) {
     ANUAL("Anual", Icons.Rounded.DateRange)
 }
 
-// Ordem das abas: Tarefas, Rotina da Casa, Hábitos, Sentimentos, Compras, Notas, Trabalho, Lembretes
 enum class PlannerSection(
     val title: String,
     val bannerTitle: String,
@@ -317,10 +335,10 @@ enum class PlannerSection(
         SageAccent
     ),
     SENTIMENTOS(
-        "Sentimentos",
-        "Diário de Sentimentos",
-        "Um espaço seguro para acolher suas emoções",
-        Icons.Rounded.FavoriteBorder,
+        "Diário",
+        "Meu Diário & Sentimentos",
+        "Registre como foi o seu dia com fotos, cores e formatação",
+        Icons.Rounded.AutoStories,
         MoodLilac
     ),
     COMPRAS(
@@ -377,13 +395,48 @@ data class HabitItem(
     val completedDates: MutableList<String> = mutableStateListOf()
 )
 
+// ==================== REGISTRO DETALHADO DO CICLO MENSTRUAL ====================
+data class CycleDayLog(
+    val isoDate: String,
+    val flowIntensity: String = "",        // "", "Leve", "Moderado", "Intenso", "Escape"
+    val cervicalMucus: String = "",        // "", "Seco", "Pegajoso", "Cremoso", "Clara de ovo", "Aquoso"
+    val pmsSymptoms: List<String> = emptyList(), // Cólica, Dor de cabeça, Inchaço, Irritabilidade, Sensibilidade nos seios, Fadiga, Acne, Desejo por doces
+    val hadSex: Boolean = false,
+    val usedCondom: Boolean? = null,       // null = não aplicável, true = com camisinha, false = sem camisinha
+    val notes: String = ""
+) {
+    fun hasAnyDetail(): Boolean {
+        return flowIntensity.isNotEmpty() ||
+            cervicalMucus.isNotEmpty() ||
+            pmsSymptoms.isNotEmpty() ||
+            hadSex ||
+            notes.isNotBlank()
+    }
+}
+
+// ==================== ESTRUTURA DO DIÁRIO RICO (SPANS + FOTOS) ====================
+data class RichSpanData(
+    val start: Int,
+    val end: Int,
+    val bold: Boolean = false,
+    val italic: Boolean = false,
+    val underline: Boolean = false,
+    val strikethrough: Boolean = false,
+    val textColorArgb: Int? = null,
+    val highlightColorArgb: Int? = null
+)
+
 data class MoodEntry(
     val id: Long = System.nanoTime(),
     val isoDate: String,
     val displayDate: String,
     val moodEmoji: String,
     val moodLabel: String,
-    val note: String
+    val title: String = "",
+    val note: String,
+    val spans: List<RichSpanData> = emptyList(),
+    val photoPaths: List<String> = emptyList(),
+    val cardBgArgb: Int = 0xFFFFFFFF.toInt()
 )
 
 data class NoteItem(
@@ -406,6 +459,131 @@ data class MonthlyMemoryItem(
     val monthValue: Int,
     val highlight: String
 )
+
+// ==================== HELPERS DE TEXTO RICO & FOTOS DO DIÁRIO ====================
+fun buildRichAnnotatedString(text: String, spans: List<RichSpanData>): AnnotatedString {
+    return buildAnnotatedString {
+        append(text)
+        spans.forEach { sp ->
+            val safeStart = sp.start.coerceIn(0, text.length)
+            val safeEnd = sp.end.coerceIn(safeStart, text.length)
+            if (safeStart < safeEnd) {
+                val decorations = mutableListOf<TextDecoration>()
+                if (sp.underline) decorations.add(TextDecoration.Underline)
+                if (sp.strikethrough) decorations.add(TextDecoration.LineThrough)
+                addStyle(
+                    style = SpanStyle(
+                        fontWeight = if (sp.bold) FontWeight.Bold else null,
+                        fontStyle = if (sp.italic) FontStyle.Italic else null,
+                        textDecoration = if (decorations.isNotEmpty()) TextDecoration.combine(decorations) else null,
+                        color = sp.textColorArgb?.let { Color(it) } ?: Color.Unspecified,
+                        background = sp.highlightColorArgb?.let { Color(it) } ?: Color.Unspecified
+                    ),
+                    start = safeStart,
+                    end = safeEnd
+                )
+            }
+        }
+    }
+}
+
+fun adjustSpansForTextEdit(
+    oldText: String,
+    newText: String,
+    oldSpans: List<RichSpanData>
+): List<RichSpanData> {
+    if (oldText == newText) return oldSpans
+    var prefix = 0
+    val minLen = minOf(oldText.length, newText.length)
+    while (prefix < minLen && oldText[prefix] == newText[prefix]) {
+        prefix++
+    }
+    var oldSuffix = oldText.length
+    var newSuffix = newText.length
+    while (oldSuffix > prefix && newSuffix > prefix && oldText[oldSuffix - 1] == newText[newSuffix - 1]) {
+        oldSuffix--
+        newSuffix--
+    }
+    val delta = newText.length - oldText.length
+    return oldSpans.mapNotNull { sp ->
+        var s = sp.start
+        var e = sp.end
+        if (s >= oldSuffix) {
+            s += delta
+        } else if (s > prefix) {
+            s = prefix
+        }
+        if (e >= oldSuffix) {
+            e += delta
+        } else if (e > prefix) {
+            e = (prefix + (newSuffix - prefix)).coerceAtLeast(s)
+        }
+        s = s.coerceIn(0, newText.length)
+        e = e.coerceIn(s, newText.length)
+        if (s < e) sp.copy(start = s, end = e) else null
+    }
+}
+
+object DiaryPhotoStorage {
+    fun getPhotosDir(context: Context): File {
+        val dir = File(context.filesDir, "diary_photos")
+        if (!dir.exists()) dir.mkdirs()
+        return dir
+    }
+
+    fun copyAndCompressUriToInternal(context: Context, uri: Uri): String? {
+        return try {
+            val input = context.contentResolver.openInputStream(uri) ?: return null
+            val originalBitmap = BitmapFactory.decodeStream(input)
+            input.close()
+            if (originalBitmap == null) return null
+
+            val maxDim = 1280
+            val width = originalBitmap.width
+            val height = originalBitmap.height
+            val scale = if (width > maxDim || height > maxDim) {
+                maxDim.toFloat() / maxOf(width, height).toFloat()
+            } else {
+                1f
+            }
+            val targetW = (width * scale).toInt().coerceAtLeast(1)
+            val targetH = (height * scale).toInt().coerceAtLeast(1)
+            val scaledBitmap = if (scale < 1f) {
+                Bitmap.createScaledBitmap(originalBitmap, targetW, targetH, true)
+            } else {
+                originalBitmap
+            }
+
+            val fileName = "diary_${System.currentTimeMillis()}_${(100..999).random()}.jpg"
+            val outFile = File(getPhotosDir(context), fileName)
+            FileOutputStream(outFile).use { fos ->
+                scaledBitmap.compress(Bitmap.CompressFormat.JPEG, 82, fos)
+            }
+            if (scaledBitmap != originalBitmap) scaledBitmap.recycle()
+            originalBitmap.recycle()
+            fileName
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun loadBitmap(context: Context, fileName: String): Bitmap? {
+        return try {
+            val file = File(getPhotosDir(context), fileName)
+            if (!file.exists()) return null
+            BitmapFactory.decodeFile(file.absolutePath)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun deletePhotoFile(context: Context, fileName: String) {
+        runCatching {
+            val file = File(getPhotosDir(context), fileName)
+            if (file.exists()) file.delete()
+        }
+    }
+}
 
 // ==================== CÁLCULO AUTOMÁTICO DO CICLO MENSTRUAL ====================
 fun calculateAutomaticCycleLength(periodDays: List<String>, fallbackLength: Int = 28): Pair<Int, Boolean> {
@@ -431,13 +609,13 @@ fun calculateAutomaticCycleLength(periodDays: List<String>, fallbackLength: Int 
 }
 
 // ==================== PERSISTÊNCIA LOCAL + EXPORTAR/RESTAURAR BACKUP ====================
-class PlannerStorage(context: Context) {
+class PlannerStorage(private val context: Context) {
     private val prefs = context.getSharedPreferences("planner_digital_prefs", Context.MODE_PRIVATE)
 
     fun exportAllToJson(): String {
         val root = JSONObject()
         root.put("app", "MeuPlanner")
-        root.put("version", 1)
+        root.put("version", 3)
         root.put("exportedAt", LocalDateTime.now().toString())
 
         val stringsObj = JSONObject()
@@ -456,8 +634,20 @@ class PlannerStorage(context: Context) {
             }
         }
 
+        val photosObj = JSONObject()
+        val photosDir = DiaryPhotoStorage.getPhotosDir(context)
+        photosDir.listFiles()?.forEach { file ->
+            if (file.isFile) {
+                runCatching {
+                    val bytes = file.readBytes()
+                    photosObj.put(file.name, Base64.encodeToString(bytes, Base64.NO_WRAP))
+                }
+            }
+        }
+
         root.put("strings", stringsObj)
         root.put("stringSets", stringSetsObj)
+        root.put("diaryPhotosBase64", photosObj)
         return root.toString(2)
     }
 
@@ -489,6 +679,20 @@ class PlannerStorage(context: Context) {
                         set.add(arr.getString(i))
                     }
                     editor.putStringSet(key, set)
+                }
+            }
+
+            val photosObj = root.optJSONObject("diaryPhotosBase64")
+            if (photosObj != null) {
+                val photosDir = DiaryPhotoStorage.getPhotosDir(context)
+                val pKeys = photosObj.keys()
+                while (pKeys.hasNext()) {
+                    val fileName = pKeys.next()
+                    val b64 = photosObj.getString(fileName)
+                    runCatching {
+                        val bytes = Base64.decode(b64, Base64.DEFAULT)
+                        File(photosDir, fileName).writeBytes(bytes)
+                    }
                 }
             }
 
@@ -714,13 +918,35 @@ class PlannerStorage(context: Context) {
     fun saveMoods(list: List<MoodEntry>) {
         val array = JSONArray()
         list.forEach { entry ->
+            val spansArr = JSONArray()
+            entry.spans.forEach { sp ->
+                val sObj = JSONObject().apply {
+                    put("start", sp.start)
+                    put("end", sp.end)
+                    put("bold", sp.bold)
+                    put("italic", sp.italic)
+                    put("underline", sp.underline)
+                    put("strikethrough", sp.strikethrough)
+                    if (sp.textColorArgb != null) put("textColorArgb", sp.textColorArgb)
+                    if (sp.highlightColorArgb != null) put("highlightColorArgb", sp.highlightColorArgb)
+                }
+                spansArr.put(sObj)
+            }
+
+            val photosArr = JSONArray()
+            entry.photoPaths.forEach { photosArr.put(it) }
+
             val obj = JSONObject().apply {
                 put("id", entry.id)
                 put("isoDate", entry.isoDate)
                 put("displayDate", entry.displayDate)
                 put("moodEmoji", entry.moodEmoji)
                 put("moodLabel", entry.moodLabel)
+                put("title", entry.title)
                 put("note", entry.note)
+                put("spans", spansArr)
+                put("photoPaths", photosArr)
+                put("cardBgArgb", entry.cardBgArgb)
             }
             array.put(obj)
         }
@@ -733,13 +959,38 @@ class PlannerStorage(context: Context) {
             val array = JSONArray(raw)
             List(array.length()) { i ->
                 val obj = array.getJSONObject(i)
+
+                val spansJson = obj.optJSONArray("spans") ?: JSONArray()
+                val parsedSpans = List(spansJson.length()) { sIdx ->
+                    val sObj = spansJson.getJSONObject(sIdx)
+                    RichSpanData(
+                        start = sObj.getInt("start"),
+                        end = sObj.getInt("end"),
+                        bold = sObj.optBoolean("bold", false),
+                        italic = sObj.optBoolean("italic", false),
+                        underline = sObj.optBoolean("underline", false),
+                        strikethrough = sObj.optBoolean("strikethrough", false),
+                        textColorArgb = if (sObj.has("textColorArgb")) sObj.getInt("textColorArgb") else null,
+                        highlightColorArgb = if (sObj.has("highlightColorArgb")) sObj.getInt("highlightColorArgb") else null
+                    )
+                }
+
+                val photosJson = obj.optJSONArray("photoPaths") ?: JSONArray()
+                val parsedPhotos = List(photosJson.length()) { pIdx ->
+                    photosJson.getString(pIdx)
+                }
+
                 MoodEntry(
                     id = obj.optLong("id", System.nanoTime() + i),
                     isoDate = obj.optString("isoDate", LocalDate.now().toString()),
                     displayDate = obj.optString("displayDate", obj.optString("date", "")),
                     moodEmoji = obj.getString("moodEmoji"),
                     moodLabel = obj.getString("moodLabel"),
-                    note = obj.getString("note")
+                    title = obj.optString("title", ""),
+                    note = obj.getString("note"),
+                    spans = parsedSpans,
+                    photoPaths = parsedPhotos,
+                    cardBgArgb = obj.optInt("cardBgArgb", 0xFFFFFFFF.toInt())
                 )
             }
         } catch (_: Exception) {
@@ -788,6 +1039,57 @@ class PlannerStorage(context: Context) {
     fun loadPeriodDays(): Set<String> {
         return prefs.getStringSet("menstrual_days", emptySet()) ?: emptySet()
     }
+
+    fun saveCycleDayLogs(logsMap: Map<String, CycleDayLog>) {
+        val root = JSONObject()
+        logsMap.forEach { (isoDate, log) ->
+            if (log.hasAnyDetail()) {
+                val pmsArr = JSONArray()
+                log.pmsSymptoms.forEach { pmsArr.put(it) }
+                val obj = JSONObject().apply {
+                    put("isoDate", log.isoDate)
+                    put("flowIntensity", log.flowIntensity)
+                    put("cervicalMucus", log.cervicalMucus)
+                    put("pmsSymptoms", pmsArr)
+                    put("hadSex", log.hadSex)
+                    if (log.usedCondom != null) {
+                        put("usedCondom", log.usedCondom)
+                    }
+                    put("notes", log.notes)
+                }
+                root.put(isoDate, obj)
+            }
+        }
+        prefs.edit().putString("menstrual_cycle_logs_v1", root.toString()).apply()
+    }
+
+    fun loadCycleDayLogs(): Map<String, CycleDayLog> {
+        val raw = prefs.getString("menstrual_cycle_logs_v1", null) ?: return emptyMap()
+        return try {
+            val root = JSONObject(raw)
+            val result = mutableMapOf<String, CycleDayLog>()
+            val keys = root.keys()
+            while (keys.hasNext()) {
+                val key = keys.next()
+                val obj = root.getJSONObject(key)
+                val pmsJson = obj.optJSONArray("pmsSymptoms") ?: JSONArray()
+                val pmsList = List(pmsJson.length()) { idx -> pmsJson.getString(idx) }
+                val condomVal = if (obj.has("usedCondom")) obj.getBoolean("usedCondom") else null
+                result[key] = CycleDayLog(
+                    isoDate = obj.optString("isoDate", key),
+                    flowIntensity = obj.optString("flowIntensity", ""),
+                    cervicalMucus = obj.optString("cervicalMucus", ""),
+                    pmsSymptoms = pmsList,
+                    hadSex = obj.optBoolean("hadSex", false),
+                    usedCondom = condomVal,
+                    notes = obj.optString("notes", "")
+                )
+            }
+            result
+        } catch (_: Exception) {
+            emptyMap()
+        }
+    }
 }
 
 @Composable
@@ -806,7 +1108,7 @@ fun PlannerMainScreen() {
                 context.contentResolver.openOutputStream(uri)?.use { out ->
                     out.write(jsonContent.toByteArray(Charsets.UTF_8))
                 }
-                Toast.makeText(context, "Backup salvo com sucesso!", Toast.LENGTH_LONG).show()
+                Toast.makeText(context, "Backup salvo com sucesso (incluindo fotos e ciclo)!", Toast.LENGTH_LONG).show()
             } catch (_: Exception) {
                 Toast.makeText(context, "Erro ao salvar o arquivo de backup.", Toast.LENGTH_LONG).show()
             }
@@ -865,7 +1167,7 @@ fun PlannerMainScreen() {
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text(
-                        text = "Salve seus dados no Google Drive ou no aparelho antes de desinstalar o app, e restaure quando quiser.",
+                        text = "Salve seus dados, fotos do diário e registros do ciclo menstrual no Google Drive ou no aparelho antes de desinstalar o app.",
                         fontSize = 13.sp,
                         color = TextMuted
                     )
@@ -1039,6 +1341,7 @@ fun PlannerMainScreen() {
                             displayDate = LocalDate.now().format(DateTimeFormatter.ofPattern("dd/MM")),
                             moodEmoji = "🌸",
                             moodLabel = "Grata e tranquila",
+                            title = "Um dia leve",
                             note = "Manhã produtiva e organizada."
                         )
                     )
@@ -1078,6 +1381,12 @@ fun PlannerMainScreen() {
     val periodDays = remember {
         mutableStateListOf<String>().apply {
             addAll(storage.loadPeriodDays())
+        }
+    }
+
+    val cycleDayLogs = remember {
+        mutableStateMapOf<String, CycleDayLog>().apply {
+            putAll(storage.loadCycleDayLogs())
         }
     }
 
@@ -1136,14 +1445,24 @@ fun PlannerMainScreen() {
                         habits = habits,
                         moodEntries = moodEntries,
                         periodDays = periodDays,
-                        onTogglePeriodDay = { date ->
+                        onSetPeriodDay = { date, isPeriod ->
                             val iso = date.toString()
-                            if (periodDays.contains(iso)) {
-                                periodDays.remove(iso)
+                            if (isPeriod) {
+                                if (!periodDays.contains(iso)) periodDays.add(iso)
                             } else {
-                                periodDays.add(iso)
+                                periodDays.remove(iso)
                             }
                             storage.savePeriodDays(periodDays.toSet())
+                        },
+                        cycleDayLogs = cycleDayLogs,
+                        onSaveCycleDayLog = { date, updatedLog ->
+                            val iso = date.toString()
+                            if (updatedLog.hasAnyDetail()) {
+                                cycleDayLogs[iso] = updatedLog
+                            } else {
+                                cycleDayLogs.remove(iso)
+                            }
+                            storage.saveCycleDayLogs(cycleDayLogs.toMap())
                         },
                         autoCycleLength = autoCycleLength,
                         isCycleCalculatedFromHistory = isCycleCalculatedFromHistory
@@ -1878,6 +2197,475 @@ fun StatMiniBox(
     }
 }
 
+// ==================== DIALOG DE REGISTRO DETALHADO DO CICLO MENSTRUAL ====================
+@Composable
+fun CycleDayDetailDialog(
+    date: LocalDate,
+    isPeriodDay: Boolean,
+    existingLog: CycleDayLog?,
+    onDismiss: () -> Unit,
+    onSave: (Boolean, CycleDayLog) -> Unit
+) {
+    val localePt = Locale("pt", "BR")
+    val formattedDay = date.format(DateTimeFormatter.ofPattern("dd 'de' MMMM 'de' yyyy", localePt))
+
+    var periodChecked by remember { mutableStateOf(isPeriodDay) }
+    var flowIntensity by remember {
+        mutableStateOf(existingLog?.flowIntensity ?: if (isPeriodDay) "Moderado" else "")
+    }
+    var cervicalMucus by remember { mutableStateOf(existingLog?.cervicalMucus ?: "") }
+    val selectedPms = remember {
+        mutableStateListOf<String>().apply {
+            addAll(existingLog?.pmsSymptoms ?: emptyList())
+        }
+    }
+    var hadSex by remember { mutableStateOf(existingLog?.hadSex ?: false) }
+    var usedCondom by remember { mutableStateOf(existingLog?.usedCondom ?: true) }
+    var cycleNotes by remember { mutableStateOf(existingLog?.notes ?: "") }
+
+    val flowOptions = listOf("Leve", "Moderado", "Intenso", "Escape")
+    val mucusOptions = listOf(
+        "Seco" to "🏜️",
+        "Pegajoso" to "💧",
+        "Cremoso" to "🥛",
+        "Clara de ovo" to "🥚",
+        "Aquoso" to "🌊"
+    )
+    val pmsOptions = listOf(
+        "Cólica",
+        "Dor de cabeça",
+        "Inchaço",
+        "Irritabilidade",
+        "Sensibilidade nos seios",
+        "Fadiga",
+        "Acne",
+        "Desejo por doces"
+    )
+
+    Dialog(onDismissRequest = onDismiss) {
+        Card(
+            shape = RoundedCornerShape(24.dp),
+            colors = CardDefaults.cardColors(containerColor = CardWhite),
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = 640.dp)
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(18.dp)
+            ) {
+                // Cabeçalho do modal
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clip(CircleShape)
+                                .background(PeriodSoftBg),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Favorite,
+                                contentDescription = null,
+                                tint = PeriodCoral,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Column {
+                            Text(
+                                text = "Registro do Ciclo",
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = TextDark
+                            )
+                            Text(
+                                text = formattedDay,
+                                fontSize = 12.sp,
+                                color = PeriodCoral,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+
+                    IconButton(onClick = onDismiss, modifier = Modifier.size(30.dp)) {
+                        Icon(Icons.Rounded.Close, contentDescription = "Fechar", tint = TextMuted)
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+                HorizontalDivider(color = SandBeige)
+
+                Column(
+                    modifier = Modifier
+                        .weight(1f, fill = false)
+                        .verticalScroll(rememberScrollState())
+                        .padding(vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    // 1. Menstruação e Fluxo
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(if (periodChecked) PeriodSoftBg.copy(alpha = 0.6f) else BgCream)
+                            .padding(12.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(
+                                    imageVector = Icons.Rounded.WaterDrop,
+                                    contentDescription = null,
+                                    tint = PeriodCoral,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = "Menstruação neste dia",
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = TextDark
+                                )
+                            }
+                            Switch(
+                                checked = periodChecked,
+                                onCheckedChange = { checked ->
+                                    periodChecked = checked
+                                    if (checked && flowIntensity.isEmpty()) {
+                                        flowIntensity = "Moderado"
+                                    } else if (!checked) {
+                                        flowIntensity = ""
+                                    }
+                                },
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = Color.White,
+                                    checkedTrackColor = PeriodCoral
+                                )
+                            )
+                        }
+
+                        if (periodChecked) {
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Text(
+                                text = "Intensidade do fluxo:",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = TextMuted
+                            )
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                flowOptions.forEach { option ->
+                                    val selected = flowIntensity == option
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(if (selected) PeriodCoral else CardWhite)
+                                            .border(
+                                                1.dp,
+                                                if (selected) PeriodCoral else SandBeige,
+                                                RoundedCornerShape(10.dp)
+                                            )
+                                            .clickable { flowIntensity = option }
+                                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                                    ) {
+                                        Text(
+                                            text = option,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = if (selected) Color.White else TextDark
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // 2. Relação Sexual & Uso de Camisinha
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(if (hadSex) RoseLight.copy(alpha = 0.65f) else BgCream)
+                            .padding(12.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(text = "❤️", fontSize = 16.sp)
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = "Relação sexual",
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = TextDark
+                                )
+                            }
+                            Switch(
+                                checked = hadSex,
+                                onCheckedChange = { hadSex = it },
+                                colors = SwitchDefaults.colors(
+                                    checkedThumbColor = Color.White,
+                                    checkedTrackColor = CycleLogPink
+                                )
+                            )
+                        }
+
+                        if (hadSex) {
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Text(
+                                text = "Proteção / Uso de camisinha:",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = TextMuted
+                            )
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(if (usedCondom) FertileSage else CardWhite)
+                                        .border(
+                                            1.dp,
+                                            if (usedCondom) FertileSage else SandBeige,
+                                            RoundedCornerShape(12.dp)
+                                        )
+                                        .clickable { usedCondom = true }
+                                        .padding(vertical = 8.dp, horizontal = 8.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = "🛡️ Com camisinha",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (usedCondom) Color.White else TextDark
+                                    )
+                                }
+
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(if (!usedCondom) PeriodCoral else CardWhite)
+                                        .border(
+                                            1.dp,
+                                            if (!usedCondom) PeriodCoral else SandBeige,
+                                            RoundedCornerShape(12.dp)
+                                        )
+                                        .clickable { usedCondom = false }
+                                        .padding(vertical = 8.dp, horizontal = 8.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = "⚠️ Sem camisinha",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (!usedCondom) Color.White else TextDark
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // 3. Muco Cervical
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(BgCream)
+                            .padding(12.dp)
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(text = "💧", fontSize = 16.sp)
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "Muco Cervical",
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = TextDark
+                            )
+                        }
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            mucusOptions.forEach { (label, emoji) ->
+                                val selected = cervicalMucus == label
+                                Column(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(if (selected) FertileSage else CardWhite)
+                                        .border(
+                                            1.dp,
+                                            if (selected) FertileSage else SandBeige,
+                                            RoundedCornerShape(12.dp)
+                                        )
+                                        .clickable {
+                                            cervicalMucus = if (selected) "" else label
+                                        }
+                                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally
+                                ) {
+                                    Text(text = emoji, fontSize = 16.sp)
+                                    Spacer(modifier = Modifier.height(2.dp))
+                                    Text(
+                                        text = label,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (selected) Color.White else TextDark
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // 4. Sintomas de TPM
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(BgCream)
+                            .padding(12.dp)
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(text = "🌡️", fontSize = 16.sp)
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "Sintomas de TPM / Físicos",
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = TextDark
+                            )
+                        }
+                        Spacer(modifier = Modifier.height(8.dp))
+
+                        pmsOptions.chunked(2).forEach { rowItems ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 3.dp),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                rowItems.forEach { symptom ->
+                                    val isSelected = selectedPms.contains(symptom)
+                                    Box(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(if (isSelected) MoodDotViolet else CardWhite)
+                                            .border(
+                                                1.dp,
+                                                if (isSelected) MoodDotViolet else SandBeige,
+                                                RoundedCornerShape(10.dp)
+                                            )
+                                            .clickable {
+                                                if (isSelected) selectedPms.remove(symptom)
+                                                else selectedPms.add(symptom)
+                                            }
+                                            .padding(horizontal = 8.dp, vertical = 7.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = symptom,
+                                            fontSize = 11.sp,
+                                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                            color = if (isSelected) Color.White else TextDark,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // 5. Observações livres do dia
+                    OutlinedTextField(
+                        value = cycleNotes,
+                        onValueChange = { cycleNotes = it },
+                        placeholder = { Text("Observação extra sobre seu corpo hoje...", fontSize = 12.sp) },
+                        modifier = Modifier.fillMaxWidth(),
+                        minLines = 2,
+                        shape = RoundedCornerShape(12.dp),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedContainerColor = BgCream,
+                            unfocusedContainerColor = BgCream,
+                            focusedBorderColor = PeriodCoral,
+                            unfocusedBorderColor = SandBeige
+                        )
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(8.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            onSave(
+                                false,
+                                CycleDayLog(isoDate = date.toString())
+                            )
+                            onDismiss()
+                        },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, SandBeige)
+                    ) {
+                        Text("Limpar dia", fontSize = 12.sp, color = TextMuted)
+                    }
+
+                    Button(
+                        onClick = {
+                            val updatedLog = CycleDayLog(
+                                isoDate = date.toString(),
+                                flowIntensity = if (periodChecked) flowIntensity else "",
+                                cervicalMucus = cervicalMucus,
+                                pmsSymptoms = selectedPms.toList(),
+                                hadSex = hadSex,
+                                usedCondom = if (hadSex) usedCondom else null,
+                                notes = cycleNotes.trim()
+                            )
+                            onSave(periodChecked, updatedLog)
+                            onDismiss()
+                        },
+                        modifier = Modifier.weight(1.3f),
+                        shape = RoundedCornerShape(12.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = PeriodCoral)
+                    ) {
+                        Text("Salvar Registro", fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
+    }
+}
+
 // ==================== VISÃO MENSAL COMPLETA ====================
 @Composable
 fun MonthlyView(
@@ -1888,7 +2676,9 @@ fun MonthlyView(
     habits: List<HabitItem>,
     moodEntries: List<MoodEntry>,
     periodDays: List<String>,
-    onTogglePeriodDay: (LocalDate) -> Unit,
+    onSetPeriodDay: (LocalDate, Boolean) -> Unit,
+    cycleDayLogs: Map<String, CycleDayLog>,
+    onSaveCycleDayLog: (LocalDate, CycleDayLog) -> Unit,
     autoCycleLength: Int,
     isCycleCalculatedFromHistory: Boolean
 ) {
@@ -1903,6 +2693,22 @@ fun MonthlyView(
         .replaceFirstChar { it.uppercase() }
 
     var menstrualEditMode by remember { mutableStateOf(false) }
+    var cycleDetailDialogDate by remember { mutableStateOf<LocalDate?>(null) }
+
+    if (cycleDetailDialogDate != null) {
+        val targetDate = cycleDetailDialogDate!!
+        val targetIso = targetDate.toString()
+        CycleDayDetailDialog(
+            date = targetDate,
+            isPeriodDay = periodDays.contains(targetIso),
+            existingLog = cycleDayLogs[targetIso],
+            onDismiss = { cycleDetailDialogDate = null },
+            onSave = { isPeriod, updatedLog ->
+                onSetPeriodDay(targetDate, isPeriod)
+                onSaveCycleDayLog(targetDate, updatedLog)
+            }
+        )
+    }
 
     val monthlyGoalsKey = "monthly_goals_$monthPrefix"
     val monthlyGoals = remember(monthPrefix) {
@@ -1965,6 +2771,12 @@ fun MonthlyView(
             .sortedByDescending { it.third }
     }
 
+    val monthCycleLogs = remember(cycleDayLogs.toMap(), monthPrefix) {
+        cycleDayLogs.values
+            .filter { it.isoDate.startsWith(monthPrefix) && it.hasAnyDetail() }
+            .sortedByDescending { it.isoDate }
+    }
+
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(16.dp),
@@ -1980,10 +2792,16 @@ fun MonthlyView(
                     Icon(Icons.Rounded.ChevronLeft, contentDescription = "Mês anterior", tint = RosePrimary)
                 }
                 Text(
-                    text = if (menstrualEditMode) "Toque nos dias de menstruação" else "Toque em um dia para abrir o planner",
+                    text = if (menstrualEditMode) {
+                        "Toque no dia para registrar ciclo, TPM, muco ou relação"
+                    } else {
+                        "Toque em um dia para abrir o planner"
+                    },
                     fontSize = 12.sp,
                     fontWeight = if (menstrualEditMode) FontWeight.Bold else FontWeight.Normal,
-                    color = if (menstrualEditMode) PeriodCoral else TextMuted
+                    color = if (menstrualEditMode) PeriodCoral else TextMuted,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.weight(1f)
                 )
                 IconButton(onClick = { onMonthChange(selectedDate.plusMonths(1)) }) {
                     Icon(Icons.Rounded.ChevronRight, contentDescription = "Próximo mês", tint = RosePrimary)
@@ -1991,7 +2809,7 @@ fun MonthlyView(
             }
         }
 
-        // 1. Calendário mensal com cores totalmente distintas
+        // 1. Calendário mensal
         item {
             Card(
                 shape = RoundedCornerShape(22.dp),
@@ -2034,6 +2852,8 @@ fun MonthlyView(
                                     val isSelected = cellDate == selectedDate
                                     val isToday = cellDate == LocalDate.now()
 
+                                    val dayCycleLog = cycleDayLogs[cellIso]
+                                    val hasCycleLog = dayCycleLog?.hasAnyDetail() == true
                                     val hasTasks = remember(cellDate) { storage.hasDailyTasksForDate(cellDate) }
                                     val hasMood = monthMoods.any { it.isoDate == cellIso }
                                     val hasHabit = habits.any { it.completedDates.contains(cellIso) }
@@ -2069,7 +2889,7 @@ fun MonthlyView(
                                             )
                                             .clickable {
                                                 if (menstrualEditMode) {
-                                                    onTogglePeriodDay(cellDate)
+                                                    cycleDetailDialogDate = cellDate
                                                 } else {
                                                     onDateSelected(cellDate)
                                                 }
@@ -2090,7 +2910,7 @@ fun MonthlyView(
                                                     else -> TextDark
                                                 }
                                             )
-                                            if (hasTasks || hasMood || hasHabit) {
+                                            if (hasTasks || hasMood || hasHabit || hasCycleLog) {
                                                 Row(
                                                     horizontalArrangement = Arrangement.spacedBy(2.dp),
                                                     modifier = Modifier
@@ -2105,6 +2925,14 @@ fun MonthlyView(
                                                             vertical = if (isPeriod) 1.dp else 0.dp
                                                         )
                                                 ) {
+                                                    if (hasCycleLog) {
+                                                        Box(
+                                                            modifier = Modifier
+                                                                .size(5.dp)
+                                                                .clip(CircleShape)
+                                                                .background(CycleLogPink)
+                                                        )
+                                                    }
                                                     if (hasTasks) {
                                                         Box(
                                                             modifier = Modifier
@@ -2160,15 +2988,16 @@ fun MonthlyView(
                         horizontalArrangement = Arrangement.SpaceAround,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
+                        LegendDot(color = CycleLogPink, label = "Ciclo/TPM")
                         LegendDot(color = TaskDotBlue, label = "Tarefas")
                         LegendDot(color = HabitDotGreen, label = "Hábitos")
-                        LegendDot(color = MoodDotViolet, label = "Humor")
+                        LegendDot(color = MoodDotViolet, label = "Diário")
                     }
                 }
             }
         }
 
-        // 2. Calendário Menstrual com média automática
+        // 2. Calendário Menstrual & Sintomas / Muco / Relação
         item {
             Card(
                 shape = RoundedCornerShape(20.dp),
@@ -2195,9 +3024,9 @@ fun MonthlyView(
                             )
                         }
                         Spacer(modifier = Modifier.width(10.dp))
-                        Column {
+                        Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "Calendário Menstrual",
+                                text = "Calendário Menstrual & Sintomas",
                                 fontSize = 15.sp,
                                 fontWeight = FontWeight.Bold,
                                 color = TextDark
@@ -2207,7 +3036,7 @@ fun MonthlyView(
                                     val nextDate = lastCycleStart.plusDays(autoCycleLength.toLong())
                                     "Próximo ciclo previsto: ${nextDate.format(DateTimeFormatter.ofPattern("dd/MM"))}"
                                 } else {
-                                    "Ative para marcar seus dias no calendário"
+                                    "Registre menstruação, TPM, muco e relação"
                                 },
                                 fontSize = 12.sp,
                                 color = TextMuted
@@ -2217,26 +3046,52 @@ fun MonthlyView(
 
                     Spacer(modifier = Modifier.height(12.dp))
 
-                    Button(
-                        onClick = { menstrualEditMode = !menstrualEditMode },
+                    Row(
                         modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(14.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = if (menstrualEditMode) PeriodCoral else PeriodSoftBg,
-                            contentColor = if (menstrualEditMode) Color.White else PeriodCoral
-                        )
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Icon(
-                            imageVector = if (menstrualEditMode) Icons.Rounded.Check else Icons.Rounded.EditCalendar,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            text = if (menstrualEditMode) "Concluir marcação de dias" else "Marcar dias de menstruação",
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 13.sp
-                        )
+                        Button(
+                            onClick = { menstrualEditMode = !menstrualEditMode },
+                            modifier = Modifier.weight(1.3f),
+                            shape = RoundedCornerShape(14.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = if (menstrualEditMode) PeriodCoral else PeriodSoftBg,
+                                contentColor = if (menstrualEditMode) Color.White else PeriodCoral
+                            )
+                        ) {
+                            Icon(
+                                imageVector = if (menstrualEditMode) Icons.Rounded.Check else Icons.Rounded.EditCalendar,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = if (menstrualEditMode) "Concluir edição" else "Registrar no calendário",
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 12.sp
+                            )
+                        }
+
+                        OutlinedButton(
+                            onClick = {
+                                val target = if (YearMonth.from(selectedDate) == yearMonth) {
+                                    selectedDate
+                                } else {
+                                    LocalDate.now()
+                                }
+                                cycleDetailDialogDate = target
+                            },
+                            modifier = Modifier.weight(0.9f),
+                            shape = RoundedCornerShape(14.dp),
+                            border = BorderStroke(1.dp, CycleLogPink)
+                        ) {
+                            Text(
+                                text = "+ Hoje",
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 12.sp,
+                                color = CycleLogPink
+                            )
+                        }
                     }
 
                     Spacer(modifier = Modifier.height(12.dp))
@@ -2281,6 +3136,113 @@ fun MonthlyView(
                             )
                         }
                     }
+
+                    // Lista dos registros do ciclo neste mês
+                    if (monthCycleLogs.isNotEmpty()) {
+                        Spacer(modifier = Modifier.height(12.dp))
+                        HorizontalDivider(color = SandBeige)
+                        Spacer(modifier = Modifier.height(10.dp))
+
+                        Text(
+                            text = "Anotações do Ciclo em $monthName (${monthCycleLogs.size})",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = TextDark
+                        )
+                        Spacer(modifier = Modifier.height(6.dp))
+
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            monthCycleLogs.forEach { log ->
+                                val parsedDate = runCatching { LocalDate.parse(log.isoDate) }.getOrNull()
+                                val shortDay = parsedDate?.format(DateTimeFormatter.ofPattern("dd/MM")) ?: log.isoDate
+
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .background(BgCream)
+                                        .clickable {
+                                            if (parsedDate != null) {
+                                                cycleDetailDialogDate = parsedDate
+                                            }
+                                        }
+                                        .padding(10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = "Dia $shortDay",
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = PeriodCoral
+                                        )
+                                        Icon(
+                                            imageVector = Icons.Rounded.Edit,
+                                            contentDescription = "Editar dia",
+                                            tint = TextMuted,
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                    }
+
+                                    // Tags de fluxo, relação/camisinha e muco
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .horizontalScroll(rememberScrollState()),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        if (log.flowIntensity.isNotEmpty()) {
+                                            CycleBadgeChip(
+                                                text = "🩸 Fluxo: ${log.flowIntensity}",
+                                                bg = PeriodSoftBg,
+                                                fg = PeriodCoral
+                                            )
+                                        }
+                                        if (log.hadSex) {
+                                            val condomLabel = when (log.usedCondom) {
+                                                true -> "❤️ Relação • 🛡️ Com camisinha"
+                                                false -> "❤️ Relação • ⚠️ Sem camisinha"
+                                                null -> "❤️ Relação"
+                                            }
+                                            CycleBadgeChip(
+                                                text = condomLabel,
+                                                bg = RoseLight,
+                                                fg = CycleLogPink
+                                            )
+                                        }
+                                        if (log.cervicalMucus.isNotEmpty()) {
+                                            CycleBadgeChip(
+                                                text = "💧 Muco: ${log.cervicalMucus}",
+                                                bg = FertileSoftBg,
+                                                fg = FertileSage
+                                            )
+                                        }
+                                    }
+
+                                    if (log.pmsSymptoms.isNotEmpty()) {
+                                        Text(
+                                            text = "🌡️ TPM: ${log.pmsSymptoms.joinToString(", ")}",
+                                            fontSize = 11.sp,
+                                            color = MoodDotViolet,
+                                            fontWeight = FontWeight.Medium
+                                        )
+                                    }
+
+                                    if (log.notes.isNotEmpty()) {
+                                        Text(
+                                            text = log.notes,
+                                            fontSize = 11.sp,
+                                            color = TextDark
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -2307,7 +3269,7 @@ fun MonthlyView(
 
                     if (moodSummary.isEmpty()) {
                         Text(
-                            text = "Registre seus sentimentos na aba Diário para visualizar seu resumo emocional aqui.",
+                            text = "Escreva no seu Diário para visualizar seu resumo emocional aqui.",
                             fontSize = 12.sp,
                             color = TextMuted
                         )
@@ -2663,6 +3625,23 @@ fun MonthlyView(
 }
 
 @Composable
+fun CycleBadgeChip(text: String, bg: Color, fg: Color) {
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(8.dp))
+            .background(bg)
+            .padding(horizontal = 8.dp, vertical = 3.dp)
+    ) {
+        Text(
+            text = text,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Bold,
+            color = fg
+        )
+    }
+}
+
+@Composable
 fun LegendDot(color: Color, borderColor: Color = color, label: String) {
     Row(verticalAlignment = Alignment.CenterVertically) {
         Box(
@@ -2849,17 +3828,78 @@ fun SingleDayUnifiedScrollPage(
     var newHabitName by remember { mutableStateOf("") }
     var habitConsistencyMode by remember { mutableStateOf(HabitConsistencyMode.SEMANAL) }
 
+    // Estados do Diário Rico (Texto formatado, cores, fotos, edição)
     val moods = listOf(
         "🌸" to "Tranquila",
         "✨" to "Inspirada",
         "🥰" to "Grata",
+        "😊" to "Feliz",
         "😴" to "Cansada",
         "🌧️" to "Sensível",
-        "🌿" to "Equilibrada"
+        "🌿" to "Equilibrada",
+        "💪" to "Motivada"
     )
     var selectedMood by remember { mutableStateOf(moods[0]) }
-    var reflectionText by remember { mutableStateOf("") }
+    var diaryTitle by remember { mutableStateOf("") }
+    var diaryFieldValue by remember { mutableStateOf(TextFieldValue("")) }
+    var diarySpans by remember { mutableStateOf<List<RichSpanData>>(emptyList()) }
+    var diaryPhotos by remember { mutableStateOf<List<String>>(emptyList()) }
+    var diaryCardColor by remember { mutableStateOf(Color.White) }
+    var editingEntryId by remember { mutableStateOf<Long?>(null) }
     var showAllMoodEntries by remember { mutableStateOf(false) }
+    var previewPhotoFile by remember { mutableStateOf<String?>(null) }
+
+    var activeBold by remember { mutableStateOf(false) }
+    var activeItalic by remember { mutableStateOf(false) }
+    var activeUnderline by remember { mutableStateOf(false) }
+    var activeStrike by remember { mutableStateOf(false) }
+    var activeTextColor by remember { mutableStateOf<Color?>(null) }
+    var activeHighlightColor by remember { mutableStateOf<Color?>(null) }
+
+    val diaryPhotoPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickMultipleVisualMedia(maxItems = 6)
+    ) { uris: List<Uri> ->
+        if (uris.isNotEmpty()) {
+            val addedFiles = uris.mapNotNull { DiaryPhotoStorage.copyAndCompressUriToInternal(context, it) }
+            if (addedFiles.isNotEmpty()) {
+                diaryPhotos = diaryPhotos + addedFiles
+            } else {
+                Toast.makeText(context, "Não foi possível carregar a foto.", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    if (previewPhotoFile != null) {
+        val bmp = remember(previewPhotoFile) { DiaryPhotoStorage.loadBitmap(context, previewPhotoFile!!) }
+        Dialog(onDismissRequest = { previewPhotoFile = null }) {
+            Card(
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(containerColor = Color.Black)
+            ) {
+                Box(contentAlignment = Alignment.TopEnd) {
+                    if (bmp != null) {
+                        Image(
+                            bitmap = bmp.asImageBitmap(),
+                            contentDescription = "Foto ampliada",
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 460.dp),
+                            contentScale = ContentScale.Fit
+                        )
+                    }
+                    IconButton(
+                        onClick = { previewPhotoFile = null },
+                        modifier = Modifier
+                            .padding(8.dp)
+                            .clip(CircleShape)
+                            .background(Color.Black.copy(alpha = 0.6f))
+                    ) {
+                        Icon(Icons.Rounded.Close, contentDescription = "Fechar", tint = Color.White)
+                    }
+                }
+            }
+        }
+    }
 
     var noteTitle by remember { mutableStateOf("") }
     var noteContent by remember { mutableStateOf("") }
@@ -3095,14 +4135,242 @@ fun SingleDayUnifiedScrollPage(
                 onHabitsChanged = onSaveHabits
             )
 
-            PlannerSection.SENTIMENTOS -> moodDiaryItems(
+            PlannerSection.SENTIMENTOS -> richDiaryItems(
+                context = context,
                 selectedDate = pageDate,
                 moods = moods,
                 selectedMood = selectedMood,
                 onSelectMood = { selectedMood = it },
-                reflectionText = reflectionText,
-                onReflectionChange = { reflectionText = it },
-                onClearReflection = { reflectionText = "" },
+                diaryTitle = diaryTitle,
+                onDiaryTitleChange = { diaryTitle = it },
+                fieldValue = diaryFieldValue,
+                spans = diarySpans,
+                activeBold = activeBold,
+                activeItalic = activeItalic,
+                activeUnderline = activeUnderline,
+                activeStrike = activeStrike,
+                activeTextColor = activeTextColor,
+                activeHighlightColor = activeHighlightColor,
+                onToggleBold = {
+                    val sel = diaryFieldValue.selection
+                    if (sel.min < sel.max) {
+                        val nextState = !activeBold
+                        activeBold = nextState
+                        val newSpans = diarySpans + RichSpanData(start = sel.min, end = sel.max, bold = nextState)
+                        diarySpans = newSpans
+                        diaryFieldValue = diaryFieldValue.copy(
+                            annotatedString = buildRichAnnotatedString(diaryFieldValue.text, newSpans)
+                        )
+                    } else {
+                        activeBold = !activeBold
+                    }
+                },
+                onToggleItalic = {
+                    val sel = diaryFieldValue.selection
+                    if (sel.min < sel.max) {
+                        val nextState = !activeItalic
+                        activeItalic = nextState
+                        val newSpans = diarySpans + RichSpanData(start = sel.min, end = sel.max, italic = nextState)
+                        diarySpans = newSpans
+                        diaryFieldValue = diaryFieldValue.copy(
+                            annotatedString = buildRichAnnotatedString(diaryFieldValue.text, newSpans)
+                        )
+                    } else {
+                        activeItalic = !activeItalic
+                    }
+                },
+                onToggleUnderline = {
+                    val sel = diaryFieldValue.selection
+                    if (sel.min < sel.max) {
+                        val nextState = !activeUnderline
+                        activeUnderline = nextState
+                        val newSpans = diarySpans + RichSpanData(start = sel.min, end = sel.max, underline = nextState)
+                        diarySpans = newSpans
+                        diaryFieldValue = diaryFieldValue.copy(
+                            annotatedString = buildRichAnnotatedString(diaryFieldValue.text, newSpans)
+                        )
+                    } else {
+                        activeUnderline = !activeUnderline
+                    }
+                },
+                onToggleStrike = {
+                    val sel = diaryFieldValue.selection
+                    if (sel.min < sel.max) {
+                        val nextState = !activeStrike
+                        activeStrike = nextState
+                        val newSpans = diarySpans + RichSpanData(start = sel.min, end = sel.max, strikethrough = nextState)
+                        diarySpans = newSpans
+                        diaryFieldValue = diaryFieldValue.copy(
+                            annotatedString = buildRichAnnotatedString(diaryFieldValue.text, newSpans)
+                        )
+                    } else {
+                        activeStrike = !activeStrike
+                    }
+                },
+                onPickTextColor = { color ->
+                    activeTextColor = color
+                    val sel = diaryFieldValue.selection
+                    if (sel.min < sel.max) {
+                        val newSpans = diarySpans + RichSpanData(
+                            start = sel.min,
+                            end = sel.max,
+                            textColorArgb = color?.toArgb()
+                        )
+                        diarySpans = newSpans
+                        diaryFieldValue = diaryFieldValue.copy(
+                            annotatedString = buildRichAnnotatedString(diaryFieldValue.text, newSpans)
+                        )
+                    }
+                },
+                onPickHighlightColor = { color ->
+                    activeHighlightColor = color
+                    val sel = diaryFieldValue.selection
+                    if (sel.min < sel.max) {
+                        val newSpans = diarySpans + RichSpanData(
+                            start = sel.min,
+                            end = sel.max,
+                            highlightColorArgb = color?.toArgb()
+                        )
+                        diarySpans = newSpans
+                        diaryFieldValue = diaryFieldValue.copy(
+                            annotatedString = buildRichAnnotatedString(diaryFieldValue.text, newSpans)
+                        )
+                    }
+                },
+                onClearFormatting = {
+                    val sel = diaryFieldValue.selection
+                    activeBold = false
+                    activeItalic = false
+                    activeUnderline = false
+                    activeStrike = false
+                    activeTextColor = null
+                    activeHighlightColor = null
+                    if (sel.min < sel.max) {
+                        val filtered = diarySpans.filterNot { it.start >= sel.min && it.end <= sel.max }
+                        diarySpans = filtered
+                        diaryFieldValue = diaryFieldValue.copy(
+                            annotatedString = buildRichAnnotatedString(diaryFieldValue.text, filtered)
+                        )
+                    } else {
+                        diarySpans = emptyList()
+                        diaryFieldValue = diaryFieldValue.copy(
+                            annotatedString = buildRichAnnotatedString(diaryFieldValue.text, emptyList())
+                        )
+                    }
+                },
+                onFieldValueChange = { incoming ->
+                    val oldText = diaryFieldValue.text
+                    val newText = incoming.text
+                    var updatedSpans = adjustSpansForTextEdit(oldText, newText, diarySpans)
+
+                    if (newText.length > oldText.length) {
+                        var prefix = 0
+                        while (prefix < oldText.length && oldText[prefix] == newText[prefix]) prefix++
+                        val insertedLen = newText.length - oldText.length
+                        val hasActiveFormat = activeBold || activeItalic || activeUnderline || activeStrike ||
+                            activeTextColor != null || activeHighlightColor != null
+                        if (hasActiveFormat && insertedLen > 0) {
+                            updatedSpans = updatedSpans + RichSpanData(
+                                start = prefix,
+                                end = prefix + insertedLen,
+                                bold = activeBold,
+                                italic = activeItalic,
+                                underline = activeUnderline,
+                                strikethrough = activeStrike,
+                                textColorArgb = activeTextColor?.toArgb(),
+                                highlightColorArgb = activeHighlightColor?.toArgb()
+                            )
+                        }
+                    }
+
+                    diarySpans = updatedSpans
+                    diaryFieldValue = incoming.copy(
+                        annotatedString = buildRichAnnotatedString(newText, updatedSpans)
+                    )
+                },
+                photoPaths = diaryPhotos,
+                onAddPhotosClick = {
+                    diaryPhotoPickerLauncher.launch(
+                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                    )
+                },
+                onRemovePhoto = { fileName ->
+                    diaryPhotos = diaryPhotos - fileName
+                },
+                onPreviewPhoto = { fileName ->
+                    previewPhotoFile = fileName
+                },
+                cardBgColor = diaryCardColor,
+                onSelectCardBgColor = { diaryCardColor = it },
+                isEditingExisting = editingEntryId != null,
+                onCancelEdit = {
+                    editingEntryId = null
+                    diaryTitle = ""
+                    diaryFieldValue = TextFieldValue("")
+                    diarySpans = emptyList()
+                    diaryPhotos = emptyList()
+                    diaryCardColor = Color.White
+                },
+                onSaveDiaryEntry = {
+                    if (diaryFieldValue.text.isNotBlank() || diaryTitle.isNotBlank() || diaryPhotos.isNotEmpty()) {
+                        val existingId = editingEntryId
+                        if (existingId != null) {
+                            val idx = moodEntries.indexOfFirst { it.id == existingId }
+                            if (idx >= 0) {
+                                val old = moodEntries[idx]
+                                moodEntries[idx] = old.copy(
+                                    moodEmoji = selectedMood.first,
+                                    moodLabel = selectedMood.second,
+                                    title = diaryTitle.trim(),
+                                    note = diaryFieldValue.text,
+                                    spans = diarySpans,
+                                    photoPaths = diaryPhotos,
+                                    cardBgArgb = diaryCardColor.toArgb()
+                                )
+                            }
+                            editingEntryId = null
+                        } else {
+                            moodEntries.add(
+                                0,
+                                MoodEntry(
+                                    isoDate = pageDate.toString(),
+                                    displayDate = pageDate.format(DateTimeFormatter.ofPattern("dd/MM")),
+                                    moodEmoji = selectedMood.first,
+                                    moodLabel = selectedMood.second,
+                                    title = diaryTitle.trim(),
+                                    note = diaryFieldValue.text,
+                                    spans = diarySpans,
+                                    photoPaths = diaryPhotos,
+                                    cardBgArgb = diaryCardColor.toArgb()
+                                )
+                            )
+                        }
+                        diaryTitle = ""
+                        diaryFieldValue = TextFieldValue("")
+                        diarySpans = emptyList()
+                        diaryPhotos = emptyList()
+                        diaryCardColor = Color.White
+                        activeBold = false
+                        activeItalic = false
+                        activeUnderline = false
+                        activeStrike = false
+                        activeTextColor = null
+                        activeHighlightColor = null
+                        onSaveMoods()
+                    }
+                },
+                onStartEditingEntry = { entry ->
+                    editingEntryId = entry.id
+                    selectedMood = moods.find { it.first == entry.moodEmoji } ?: (entry.moodEmoji to entry.moodLabel)
+                    diaryTitle = entry.title
+                    diarySpans = entry.spans
+                    diaryFieldValue = TextFieldValue(
+                        annotatedString = buildRichAnnotatedString(entry.note, entry.spans),
+                        selection = TextRange(entry.note.length)
+                    )
+                    diaryPhotos = entry.photoPaths
+                    diaryCardColor = Color(entry.cardBgArgb)
+                },
                 showAllEntries = showAllMoodEntries,
                 onToggleShowAll = { showAllMoodEntries = it },
                 entries = moodEntries,
@@ -3207,6 +4475,604 @@ fun SingleDayUnifiedScrollPage(
                 }
             )
         }
+    }
+}
+
+// ==================== DIÁRIO COMPLETO COM TEXTO RICO, CORES E FOTOS ====================
+fun LazyListScope.richDiaryItems(
+    context: Context,
+    selectedDate: LocalDate,
+    moods: List<Pair<String, String>>,
+    selectedMood: Pair<String, String>,
+    onSelectMood: (Pair<String, String>) -> Unit,
+    diaryTitle: String,
+    onDiaryTitleChange: (String) -> Unit,
+    fieldValue: TextFieldValue,
+    spans: List<RichSpanData>,
+    activeBold: Boolean,
+    activeItalic: Boolean,
+    activeUnderline: Boolean,
+    activeStrike: Boolean,
+    activeTextColor: Color?,
+    activeHighlightColor: Color?,
+    onToggleBold: () -> Unit,
+    onToggleItalic: () -> Unit,
+    onToggleUnderline: () -> Unit,
+    onToggleStrike: () -> Unit,
+    onPickTextColor: (Color?) -> Unit,
+    onPickHighlightColor: (Color?) -> Unit,
+    onClearFormatting: () -> Unit,
+    onFieldValueChange: (TextFieldValue) -> Unit,
+    photoPaths: List<String>,
+    onAddPhotosClick: () -> Unit,
+    onRemovePhoto: (String) -> Unit,
+    onPreviewPhoto: (String) -> Unit,
+    cardBgColor: Color,
+    onSelectCardBgColor: (Color) -> Unit,
+    isEditingExisting: Boolean,
+    onCancelEdit: () -> Unit,
+    onSaveDiaryEntry: () -> Unit,
+    onStartEditingEntry: (MoodEntry) -> Unit,
+    showAllEntries: Boolean,
+    onToggleShowAll: (Boolean) -> Unit,
+    entries: MutableList<MoodEntry>,
+    onMoodsChanged: () -> Unit
+) {
+    val selectedIso = selectedDate.toString()
+    val filteredEntries = if (showAllEntries) entries.toList()
+    else entries.filter { it.isoDate == selectedIso }
+
+    val textColorPalette = listOf(
+        null to TextDark,
+        Color(0xFFC82333) to Color(0xFFC82333),
+        Color(0xFF7C3AED) to Color(0xFF7C3AED),
+        Color(0xFF2563EB) to Color(0xFF2563EB),
+        Color(0xFF2E7D32) to Color(0xFF2E7D32),
+        Color(0xFFD97706) to Color(0xFFD97706)
+    )
+
+    val highlightPalette = listOf(
+        null to Color.Transparent,
+        Color(0xFFFEF08A) to Color(0xFFFEF08A),
+        Color(0xFFFBCFE8) to Color(0xFFFBCFE8),
+        Color(0xFFBBF7D0) to Color(0xFFBBF7D0),
+        Color(0xFFDDD6FE) to Color(0xFFDDD6FE)
+    )
+
+    val pagePaperColors = listOf(
+        Color.White,
+        Color(0xFFFFF5F7),
+        Color(0xFFFEF9EC),
+        Color(0xFFF3F8F4),
+        Color(0xFFF5F3FF)
+    )
+
+    item(key = "diary_editor_card") {
+        Card(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp),
+            shape = RoundedCornerShape(20.dp),
+            colors = CardDefaults.cardColors(containerColor = cardBgColor),
+            border = BorderStroke(1.dp, if (isEditingExisting) MoodDotViolet else SandBeige)
+        ) {
+            Column(modifier = Modifier.padding(14.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = if (isEditingExisting) {
+                            "Editando página do diário"
+                        } else {
+                            "Como foi seu dia em ${selectedDate.format(DateTimeFormatter.ofPattern("dd/MM"))}?"
+                        },
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = if (isEditingExisting) MoodDotViolet else TextDark
+                    )
+                    if (isEditingExisting) {
+                        TextButton(onClick = onCancelEdit, contentPadding = PaddingValues(0.dp)) {
+                            Text("Cancelar edição", fontSize = 12.sp, color = PeriodCoral)
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(8.dp))
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    moods.forEach { mood ->
+                        val isSelected = selectedMood == mood
+                        Column(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(if (isSelected) MoodDotViolet.copy(alpha = 0.14f) else BgCream)
+                                .border(
+                                    1.dp,
+                                    if (isSelected) MoodDotViolet else Color.Transparent,
+                                    RoundedCornerShape(14.dp)
+                                )
+                                .clickable { onSelectMood(mood) }
+                                .padding(horizontal = 11.dp, vertical = 7.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            Text(text = mood.first, fontSize = 21.sp)
+                            Text(text = mood.second, fontSize = 11.sp, color = TextDark)
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                OutlinedTextField(
+                    value = diaryTitle,
+                    onValueChange = onDiaryTitleChange,
+                    placeholder = { Text("Título do dia (opcional)...", fontSize = 13.sp) },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedContainerColor = Color.White.copy(alpha = 0.85f),
+                        unfocusedContainerColor = Color.White.copy(alpha = 0.85f),
+                        focusedBorderColor = MoodDotViolet,
+                        unfocusedBorderColor = SandBeige
+                    )
+                )
+
+                Spacer(modifier = Modifier.height(8.dp))
+
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(BgCream)
+                        .border(1.dp, SandBeige, RoundedCornerShape(14.dp))
+                        .padding(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        FormatToggleChip(
+                            label = "N",
+                            isActive = activeBold,
+                            fontWeight = FontWeight.Bold,
+                            onClick = onToggleBold
+                        )
+                        FormatToggleChip(
+                            label = "I",
+                            isActive = activeItalic,
+                            fontStyle = FontStyle.Italic,
+                            onClick = onToggleItalic
+                        )
+                        FormatToggleChip(
+                            label = "S",
+                            isActive = activeUnderline,
+                            decoration = TextDecoration.Underline,
+                            onClick = onToggleUnderline
+                        )
+                        FormatToggleChip(
+                            label = "R",
+                            isActive = activeStrike,
+                            decoration = TextDecoration.LineThrough,
+                            onClick = onToggleStrike
+                        )
+
+                        Box(
+                            modifier = Modifier
+                                .width(1.dp)
+                                .height(22.dp)
+                                .background(SandBeige)
+                        )
+
+                        textColorPalette.forEach { (colorVal, displayColor) ->
+                            val isSelected = activeTextColor == colorVal
+                            Box(
+                                modifier = Modifier
+                                    .size(26.dp)
+                                    .clip(CircleShape)
+                                    .background(displayColor)
+                                    .border(
+                                        width = if (isSelected) 2.5.dp else 1.dp,
+                                        color = if (isSelected) MoodDotViolet else Color.White,
+                                        shape = CircleShape
+                                    )
+                                    .clickable { onPickTextColor(colorVal) },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = "A",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color.White
+                                )
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Realce:",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = TextMuted
+                        )
+                        highlightPalette.forEach { (hlVal, displayColor) ->
+                            val isSelected = activeHighlightColor == hlVal
+                            Box(
+                                modifier = Modifier
+                                    .size(24.dp)
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(if (hlVal == null) CardWhite else displayColor)
+                                    .border(
+                                        width = if (isSelected) 2.dp else 1.dp,
+                                        color = if (isSelected) MoodDotViolet else SandBeige,
+                                        shape = RoundedCornerShape(6.dp)
+                                    )
+                                    .clickable { onPickHighlightColor(hlVal) },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                if (hlVal == null) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.FormatColorReset,
+                                        contentDescription = "Sem realce",
+                                        tint = TextMuted,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                }
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.width(6.dp))
+
+                        TextButton(
+                            onClick = onClearFormatting,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                            modifier = Modifier.height(28.dp)
+                        ) {
+                            Text("Limpar estilo", fontSize = 11.sp, color = TextMuted)
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(8.dp))
+
+                OutlinedTextField(
+                    value = fieldValue,
+                    onValueChange = onFieldValueChange,
+                    placeholder = {
+                        Text(
+                            "Selecione um trecho ou ative N / I / S / cores acima para estilizar suas memórias do dia...",
+                            fontSize = 13.sp
+                        )
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    minLines = 4,
+                    shape = RoundedCornerShape(14.dp),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedContainerColor = Color.White.copy(alpha = 0.9f),
+                        unfocusedContainerColor = Color.White.copy(alpha = 0.9f),
+                        focusedBorderColor = MoodDotViolet,
+                        unfocusedBorderColor = SandBeige
+                    )
+                )
+
+                if (photoPaths.isNotEmpty()) {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        photoPaths.forEach { fileName ->
+                            val bmp = remember(fileName) { DiaryPhotoStorage.loadBitmap(context, fileName) }
+                            Box(
+                                modifier = Modifier
+                                    .size(76.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(SandBeige)
+                            ) {
+                                if (bmp != null) {
+                                    Image(
+                                        bitmap = bmp.asImageBitmap(),
+                                        contentDescription = "Foto do diário",
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .clickable { onPreviewPhoto(fileName) },
+                                        contentScale = ContentScale.Crop
+                                    )
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .padding(4.dp)
+                                        .size(20.dp)
+                                        .clip(CircleShape)
+                                        .background(Color.Black.copy(alpha = 0.65f))
+                                        .clickable { onRemovePhoto(fileName) },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Close,
+                                        contentDescription = "Remover foto",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(13.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedButton(
+                            onClick = onAddPhotosClick,
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, MoodDotViolet),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.AddPhotoAlternate,
+                                contentDescription = "Adicionar fotos",
+                                tint = MoodDotViolet,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Text(
+                                text = "Fotos",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = MoodDotViolet
+                            )
+                        }
+
+                        pagePaperColors.forEach { paperColor ->
+                            val isSelected = cardBgColor == paperColor
+                            Box(
+                                modifier = Modifier
+                                    .size(22.dp)
+                                    .clip(CircleShape)
+                                    .background(paperColor)
+                                    .border(
+                                        width = if (isSelected) 2.dp else 1.dp,
+                                        color = if (isSelected) MoodDotViolet else SandBeige,
+                                        shape = CircleShape
+                                    )
+                                    .clickable { onSelectCardBgColor(paperColor) }
+                            )
+                        }
+                    }
+
+                    Button(
+                        onClick = onSaveDiaryEntry,
+                        colors = ButtonDefaults.buttonColors(containerColor = MoodDotViolet),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Text(if (isEditingExisting) "Atualizar" else "Salvar")
+                    }
+                }
+            }
+        }
+    }
+
+    item(key = "mood_filters") {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            FilterChip(
+                selected = !showAllEntries,
+                onClick = { onToggleShowAll(false) },
+                label = {
+                    Text(
+                        text = "Este dia (${entries.count { it.isoDate == selectedIso }})",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                },
+                shape = RoundedCornerShape(12.dp),
+                colors = FilterChipDefaults.filterChipColors(
+                    containerColor = CardWhite,
+                    selectedContainerColor = MoodDotViolet,
+                    selectedLabelColor = Color.White
+                )
+            )
+            FilterChip(
+                selected = showAllEntries,
+                onClick = { onToggleShowAll(true) },
+                label = {
+                    Text(
+                        text = "Todas as páginas (${entries.size})",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                },
+                shape = RoundedCornerShape(12.dp),
+                colors = FilterChipDefaults.filterChipColors(
+                    containerColor = CardWhite,
+                    selectedContainerColor = MoodDotViolet,
+                    selectedLabelColor = Color.White
+                )
+            )
+        }
+    }
+
+    if (filteredEntries.isEmpty()) {
+        item(key = "mood_empty") {
+            Text(
+                text = "Nenhuma página escrita no diário para esta data.",
+                fontSize = 13.sp,
+                color = TextMuted,
+                textAlign = TextAlign.Center,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 16.dp)
+            )
+        }
+    }
+
+    items(filteredEntries, key = { it.id }) { entry ->
+        val styledBody = remember(entry.note, entry.spans) {
+            buildRichAnnotatedString(entry.note, entry.spans)
+        }
+        Card(
+            modifier = Modifier.padding(horizontal = 16.dp),
+            shape = RoundedCornerShape(18.dp),
+            colors = CardDefaults.cardColors(containerColor = Color(entry.cardBgArgb)),
+            border = BorderStroke(1.dp, SandBeige)
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(14.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(text = entry.moodEmoji, fontSize = 26.sp)
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        if (entry.title.isNotEmpty()) {
+                            Text(
+                                text = entry.title,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 15.sp,
+                                color = TextDark
+                            )
+                        }
+                        Text(
+                            text = "${entry.moodLabel} • ${entry.displayDate}",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MoodDotViolet
+                        )
+                    }
+
+                    IconButton(
+                        onClick = { onStartEditingEntry(entry) },
+                        modifier = Modifier.size(28.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Edit,
+                            contentDescription = "Editar página",
+                            tint = MoodDotViolet,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+
+                    IconButton(
+                        onClick = {
+                            entry.photoPaths.forEach { DiaryPhotoStorage.deletePhotoFile(context, it) }
+                            entries.remove(entry)
+                            onMoodsChanged()
+                        },
+                        modifier = Modifier.size(28.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "Excluir página",
+                            tint = TextMuted,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
+
+                if (entry.note.isNotEmpty()) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(
+                        text = styledBody,
+                        fontSize = 14.sp,
+                        lineHeight = 20.sp,
+                        color = TextDark
+                    )
+                }
+
+                if (entry.photoPaths.isNotEmpty()) {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        entry.photoPaths.forEach { fileName ->
+                            val bmp = remember(fileName) { DiaryPhotoStorage.loadBitmap(context, fileName) }
+                            if (bmp != null) {
+                                Image(
+                                    bitmap = bmp.asImageBitmap(),
+                                    contentDescription = "Recordação fotográfica",
+                                    modifier = Modifier
+                                        .size(110.dp)
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .border(1.dp, SandBeige, RoundedCornerShape(14.dp))
+                                        .clickable { onPreviewPhoto(fileName) },
+                                    contentScale = ContentScale.Crop
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun FormatToggleChip(
+    label: String,
+    isActive: Boolean,
+    fontWeight: FontWeight = FontWeight.Medium,
+    fontStyle: FontStyle = FontStyle.Normal,
+    decoration: TextDecoration = TextDecoration.None,
+    onClick: () -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .size(30.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(if (isActive) MoodDotViolet else CardWhite)
+            .border(1.dp, if (isActive) MoodDotViolet else SandBeige, RoundedCornerShape(8.dp))
+            .clickable { onClick() },
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = label,
+            fontSize = 13.sp,
+            fontWeight = fontWeight,
+            fontStyle = fontStyle,
+            textDecoration = decoration,
+            color = if (isActive) Color.White else TextDark
+        )
     }
 }
 
@@ -4661,224 +6527,6 @@ fun LazyListScope.habitTrackerItems(
                             }
                         }
                     }
-                }
-            }
-        }
-    }
-}
-
-fun LazyListScope.moodDiaryItems(
-    selectedDate: LocalDate,
-    moods: List<Pair<String, String>>,
-    selectedMood: Pair<String, String>,
-    onSelectMood: (Pair<String, String>) -> Unit,
-    reflectionText: String,
-    onReflectionChange: (String) -> Unit,
-    onClearReflection: () -> Unit,
-    showAllEntries: Boolean,
-    onToggleShowAll: (Boolean) -> Unit,
-    entries: MutableList<MoodEntry>,
-    onMoodsChanged: () -> Unit
-) {
-    val selectedIso = selectedDate.toString()
-    val filteredEntries = if (showAllEntries) entries.toList()
-    else entries.filter { it.isoDate == selectedIso }
-
-    item(key = "mood_input_card") {
-        Card(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp),
-            shape = RoundedCornerShape(18.dp),
-            colors = CardDefaults.cardColors(containerColor = CardWhite),
-            border = BorderStroke(1.dp, SandBeige)
-        ) {
-            Column(modifier = Modifier.padding(14.dp)) {
-                Text(
-                    text = "Como você está se sentindo em ${selectedDate.format(DateTimeFormatter.ofPattern("dd/MM"))}?",
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = TextDark
-                )
-                Spacer(modifier = Modifier.height(10.dp))
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    moods.forEach { mood ->
-                        val isSelected = selectedMood == mood
-                        Column(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(14.dp))
-                                .background(if (isSelected) MoodDotViolet.copy(alpha = 0.14f) else BgCream)
-                                .border(
-                                    1.dp,
-                                    if (isSelected) MoodDotViolet else Color.Transparent,
-                                    RoundedCornerShape(14.dp)
-                                )
-                                .clickable { onSelectMood(mood) }
-                                .padding(horizontal = 12.dp, vertical = 8.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally
-                        ) {
-                            Text(text = mood.first, fontSize = 22.sp)
-                            Text(text = mood.second, fontSize = 11.sp, color = TextDark)
-                        }
-                    }
-                }
-                Spacer(modifier = Modifier.height(10.dp))
-                OutlinedTextField(
-                    value = reflectionText,
-                    onValueChange = onReflectionChange,
-                    placeholder = {
-                        Text("Escreva sobre o seu dia ou algo pelo qual é grata...", fontSize = 13.sp)
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                    minLines = 2,
-                    shape = RoundedCornerShape(14.dp),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = MoodDotViolet,
-                        unfocusedBorderColor = SandBeige
-                    )
-                )
-                Spacer(modifier = Modifier.height(8.dp))
-                Button(
-                    onClick = {
-                        if (reflectionText.isNotBlank()) {
-                            entries.add(
-                                0,
-                                MoodEntry(
-                                    isoDate = selectedDate.toString(),
-                                    displayDate = selectedDate.format(DateTimeFormatter.ofPattern("dd/MM")),
-                                    moodEmoji = selectedMood.first,
-                                    moodLabel = selectedMood.second,
-                                    note = reflectionText.trim()
-                                )
-                            )
-                            onClearReflection()
-                            onMoodsChanged()
-                        }
-                    },
-                    modifier = Modifier.align(Alignment.End),
-                    colors = ButtonDefaults.buttonColors(containerColor = MoodDotViolet),
-                    shape = RoundedCornerShape(12.dp)
-                ) {
-                    Text("Salvar registro")
-                }
-            }
-        }
-    }
-
-    item(key = "mood_filters") {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            FilterChip(
-                selected = !showAllEntries,
-                onClick = { onToggleShowAll(false) },
-                label = {
-                    Text(
-                        text = "Este dia (${entries.count { it.isoDate == selectedIso }})",
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                },
-                shape = RoundedCornerShape(12.dp),
-                colors = FilterChipDefaults.filterChipColors(
-                    containerColor = CardWhite,
-                    selectedContainerColor = MoodDotViolet,
-                    selectedLabelColor = Color.White
-                )
-            )
-            FilterChip(
-                selected = showAllEntries,
-                onClick = { onToggleShowAll(true) },
-                label = {
-                    Text(
-                        text = "Ver todos (${entries.size})",
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                },
-                shape = RoundedCornerShape(12.dp),
-                colors = FilterChipDefaults.filterChipColors(
-                    containerColor = CardWhite,
-                    selectedContainerColor = MoodDotViolet,
-                    selectedLabelColor = Color.White
-                )
-            )
-        }
-    }
-
-    if (filteredEntries.isEmpty()) {
-        item(key = "mood_empty") {
-            Text(
-                text = "Nenhum registro de sentimento para esta data.",
-                fontSize = 13.sp,
-                color = TextMuted,
-                textAlign = TextAlign.Center,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(vertical = 16.dp)
-            )
-        }
-    }
-
-    items(filteredEntries, key = { it.id }) { entry ->
-        Card(
-            modifier = Modifier.padding(horizontal = 16.dp),
-            shape = RoundedCornerShape(16.dp),
-            colors = CardDefaults.cardColors(containerColor = CardWhite),
-            border = BorderStroke(1.dp, SandBeige)
-        ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(14.dp),
-                verticalAlignment = Alignment.Top
-            ) {
-                Text(text = entry.moodEmoji, fontSize = 28.sp)
-                Spacer(modifier = Modifier.width(12.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = entry.moodLabel,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 14.sp,
-                            color = TextDark
-                        )
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(
-                                text = entry.displayDate,
-                                fontSize = 12.sp,
-                                color = TextMuted
-                            )
-                            IconButton(
-                                onClick = {
-                                    entries.remove(entry)
-                                    onMoodsChanged()
-                                },
-                                modifier = Modifier.size(24.dp)
-                            ) {
-                                Icon(
-                                    Icons.Rounded.Close,
-                                    contentDescription = "Excluir registro",
-                                    tint = TextMuted,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                            }
-                        }
-                    }
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(text = entry.note, fontSize = 13.sp, color = TextDark)
                 }
             }
         }
