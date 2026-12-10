@@ -1,6 +1,7 @@
 package com.example.plannerdigital
 
 import android.Manifest
+import android.app.Activity
 import android.app.AlarmManager
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -10,8 +11,10 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -66,19 +69,27 @@ import java.time.temporal.ChronoUnit
 import java.time.temporal.TemporalAdjusters
 import java.util.Locale
 
-// Paleta de Cores Clean & Feminina
+// Paleta de Cores Clean & Feminina + Indicadores Bem Diferenciados
 val BgCream = Color(0xFFFAF7F5)
 val CardWhite = Color(0xFFFFFFFF)
 val RosePrimary = Color(0xFFC87D87)
 val RoseLight = Color(0xFFF6E6E8)
-val PeriodCoral = Color(0xFFD96B78)
-val PeriodSoftBg = Color(0xFFFCE8EB)
-val FertileSage = Color(0xFF7CA382)
-val FertileSoftBg = Color(0xFFE5F2E7)
+
+// Cores distintas para o calendário e legenda
+val PeriodCoral = Color(0xFFC82333)      // Vermelho carmim intenso (Menstruação)
+val PeriodSoftBg = Color(0xFFFADBD8)     // Fundo vermelho suave (Previsão)
+val FertileSage = Color(0xFF2E7D32)      // Verde folha (Período fértil)
+val FertileSoftBg = Color(0xFFE0F2E1)
+val TodayAmber = Color(0xFFD97706)       // Âmbar / Dourado (Dia atual - Hoje)
+val TodaySoftBg = Color(0xFFFEF3C7)
+val TaskDotBlue = Color(0xFF2563EB)      // Azul safira (Bolinha de Tarefas)
+val HabitDotGreen = Color(0xFF16A34A)    // Verde esmeralda (Bolinha de Hábitos)
+val MoodDotViolet = Color(0xFF7C3AED)    // Roxo violeta profundo (Bolinha de Humor)
+
 val SageAccent = Color(0xFF8FA893)
 val SageLight = Color(0xFFE9F0EA)
 val SandBeige = Color(0xFFEFE9E4)
-val MoodLilac = Color(0xFFB8869B)
+val MoodLilac = Color(0xFF7C3AED)
 val GoldWarm = Color(0xFFC99E76)
 val SlateBlue = Color(0xFF8A9AB8)
 val MedTeal = Color(0xFF6B9E9B)
@@ -136,7 +147,6 @@ class PlannerReminderReceiver : BroadcastReceiver() {
             NotificationManagerCompat.from(context).notify(reminderId.toInt(), notification)
         }
 
-        // Se for medicação diária recorrente, reagenda automaticamente para o dia seguinte no mesmo horário
         if (isMedication && hour in 0..23 && minute in 0..59) {
             ReminderScheduler.scheduleDailyMedication(
                 context = context,
@@ -420,9 +430,73 @@ fun calculateAutomaticCycleLength(periodDays: List<String>, fallbackLength: Int 
     }
 }
 
-// ==================== PERSISTÊNCIA LOCAL ====================
+// ==================== PERSISTÊNCIA LOCAL + EXPORTAR/RESTAURAR BACKUP ====================
 class PlannerStorage(context: Context) {
     private val prefs = context.getSharedPreferences("planner_digital_prefs", Context.MODE_PRIVATE)
+
+    fun exportAllToJson(): String {
+        val root = JSONObject()
+        root.put("app", "MeuPlanner")
+        root.put("version", 1)
+        root.put("exportedAt", LocalDateTime.now().toString())
+
+        val stringsObj = JSONObject()
+        val stringSetsObj = JSONObject()
+
+        prefs.all.forEach { (key, value) ->
+            when (value) {
+                is String -> stringsObj.put(key, value)
+                is Set<*> -> {
+                    val arr = JSONArray()
+                    value.forEach { item ->
+                        if (item is String) arr.put(item)
+                    }
+                    stringSetsObj.put(key, arr)
+                }
+            }
+        }
+
+        root.put("strings", stringsObj)
+        root.put("stringSets", stringSetsObj)
+        return root.toString(2)
+    }
+
+    fun importAllFromJson(rawJson: String): Boolean {
+        return try {
+            val root = JSONObject(rawJson)
+            if (root.optString("app") != "MeuPlanner") return false
+
+            val editor = prefs.edit()
+            editor.clear()
+
+            val stringsObj = root.optJSONObject("strings")
+            if (stringsObj != null) {
+                val keys = stringsObj.keys()
+                while (keys.hasNext()) {
+                    val key = keys.next()
+                    editor.putString(key, stringsObj.getString(key))
+                }
+            }
+
+            val stringSetsObj = root.optJSONObject("stringSets")
+            if (stringSetsObj != null) {
+                val keys = stringSetsObj.keys()
+                while (keys.hasNext()) {
+                    val key = keys.next()
+                    val arr = stringSetsObj.getJSONArray(key)
+                    val set = mutableSetOf<String>()
+                    for (i in 0 until arr.length()) {
+                        set.add(arr.getString(i))
+                    }
+                    editor.putStringSet(key, set)
+                }
+            }
+
+            editor.commit()
+        } catch (_: Exception) {
+            false
+        }
+    }
 
     fun saveStringList(key: String, list: List<String>) {
         val array = JSONArray()
@@ -721,6 +795,125 @@ fun PlannerMainScreen() {
     val context = LocalContext.current
     val storage = remember { PlannerStorage(context) }
 
+    var showBackupDialog by remember { mutableStateOf(false) }
+
+    val exportBackupLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json")
+    ) { uri: Uri? ->
+        if (uri != null) {
+            try {
+                val jsonContent = storage.exportAllToJson()
+                context.contentResolver.openOutputStream(uri)?.use { out ->
+                    out.write(jsonContent.toByteArray(Charsets.UTF_8))
+                }
+                Toast.makeText(context, "Backup salvo com sucesso!", Toast.LENGTH_LONG).show()
+            } catch (_: Exception) {
+                Toast.makeText(context, "Erro ao salvar o arquivo de backup.", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    val importBackupLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            try {
+                val rawText = context.contentResolver.openInputStream(uri)?.use { input ->
+                    input.bufferedReader(Charsets.UTF_8).readText()
+                }.orEmpty()
+
+                if (storage.importAllFromJson(rawText)) {
+                    Toast.makeText(context, "Dados restaurados com sucesso!", Toast.LENGTH_LONG).show()
+                    (context as? Activity)?.recreate()
+                } else {
+                    Toast.makeText(context, "Arquivo de backup inválido.", Toast.LENGTH_LONG).show()
+                }
+            } catch (_: Exception) {
+                Toast.makeText(context, "Não foi possível ler o arquivo selecionado.", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    if (showBackupDialog) {
+        AlertDialog(
+            onDismissRequest = { showBackupDialog = false },
+            containerColor = CardWhite,
+            icon = {
+                Box(
+                    modifier = Modifier
+                        .size(44.dp)
+                        .clip(CircleShape)
+                        .background(RoseLight),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.CloudSync,
+                        contentDescription = null,
+                        tint = RosePrimary,
+                        modifier = Modifier.size(24.dp)
+                    )
+                }
+            },
+            title = {
+                Text(
+                    text = "Backup & Restauração",
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 18.sp,
+                    color = TextDark
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(
+                        text = "Salve seus dados no Google Drive ou no aparelho antes de desinstalar o app, e restaure quando quiser.",
+                        fontSize = 13.sp,
+                        color = TextMuted
+                    )
+
+                    Button(
+                        onClick = {
+                            showBackupDialog = false
+                            val stamp = LocalDate.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd"))
+                            exportBackupLauncher.launch("meu_planner_backup_$stamp.json")
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = RosePrimary)
+                    ) {
+                        Icon(Icons.Rounded.CloudUpload, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Exportar Backup (Salvar)", fontWeight = FontWeight.Bold)
+                    }
+
+                    OutlinedButton(
+                        onClick = {
+                            showBackupDialog = false
+                            importBackupLauncher.launch(arrayOf("application/json", "*/*"))
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(1.dp, RosePrimary)
+                    ) {
+                        Icon(
+                            Icons.Rounded.CloudDownload,
+                            contentDescription = null,
+                            tint = RosePrimary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Restaurar Backup (Importar)", fontWeight = FontWeight.Bold, color = RosePrimary)
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = { showBackupDialog = false }) {
+                    Text("Fechar", color = TextMuted)
+                }
+            }
+        )
+    }
+
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
         onResult = {}
@@ -902,7 +1095,8 @@ fun PlannerMainScreen() {
                 onGoToToday = {
                     selectedDate = LocalDate.now()
                     viewMode = PlannerViewMode.DIARIO
-                }
+                },
+                onOpenBackup = { showBackupDialog = true }
             )
         }
     ) { innerPadding ->
@@ -1000,7 +1194,8 @@ fun PlannerHeader(
     selectedDate: LocalDate,
     viewMode: PlannerViewMode,
     onViewModeChange: (PlannerViewMode) -> Unit,
-    onGoToToday: () -> Unit
+    onGoToToday: () -> Unit,
+    onOpenBackup: () -> Unit
 ) {
     val localePt = Locale("pt", "BR")
     val monthName = selectedDate.month.getDisplayName(TextStyle.FULL, localePt)
@@ -1043,25 +1238,52 @@ fun PlannerHeader(
                     )
                 }
 
-                if (!isToday || viewMode != PlannerViewMode.DIARIO) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (!isToday || viewMode != PlannerViewMode.DIARIO) {
+                        OutlinedButton(
+                            onClick = onGoToToday,
+                            shape = RoundedCornerShape(14.dp),
+                            border = BorderStroke(1.dp, TodayAmber),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Today,
+                                contentDescription = "Voltar para Hoje",
+                                tint = TodayAmber,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = "Hoje",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = TodayAmber
+                            )
+                        }
+                    }
+
                     OutlinedButton(
-                        onClick = onGoToToday,
+                        onClick = onOpenBackup,
                         shape = RoundedCornerShape(14.dp),
-                        border = BorderStroke(1.dp, RosePrimary),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                        border = BorderStroke(1.dp, SandBeige),
+                        colors = ButtonDefaults.outlinedButtonColors(containerColor = BgCream),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
                     ) {
                         Icon(
-                            imageVector = Icons.Rounded.Today,
-                            contentDescription = "Voltar para Hoje",
+                            imageVector = Icons.Rounded.CloudSync,
+                            contentDescription = "Backup e Restauração",
                             tint = RosePrimary,
                             modifier = Modifier.size(16.dp)
                         )
-                        Spacer(modifier = Modifier.width(6.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
                         Text(
-                            text = "Hoje",
+                            text = "Backup",
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Bold,
-                            color = RosePrimary
+                            color = TextDark
                         )
                     }
                 }
@@ -1267,11 +1489,11 @@ fun AnnualView(
                                             .clickable { onMonthSelected(month) },
                                         shape = RoundedCornerShape(16.dp),
                                         colors = CardDefaults.cardColors(
-                                            containerColor = if (isCurrentMonth) RoseLight else BgCream
+                                            containerColor = if (isCurrentMonth) TodaySoftBg else BgCream
                                         ),
                                         border = BorderStroke(
                                             1.dp,
-                                            if (isCurrentMonth) RosePrimary else SandBeige
+                                            if (isCurrentMonth) TodayAmber else SandBeige
                                         )
                                     ) {
                                         Column(
@@ -1289,7 +1511,7 @@ fun AnnualView(
                                                     text = String.format("%02d", month.value),
                                                     fontSize = 11.sp,
                                                     fontWeight = FontWeight.Bold,
-                                                    color = RosePrimary
+                                                    color = if (isCurrentMonth) TodayAmber else RosePrimary
                                                 )
                                                 if (hasMemory) {
                                                     Icon(
@@ -1311,7 +1533,7 @@ fun AnnualView(
                                             Text(
                                                 text = if (taskCount > 0) "$taskCount tarefas" else "${ym.lengthOfMonth()} dias",
                                                 fontSize = 10.sp,
-                                                color = if (taskCount > 0) RosePrimary else TextMuted,
+                                                color = if (taskCount > 0) TaskDotBlue else TextMuted,
                                                 fontWeight = if (taskCount > 0) FontWeight.SemiBold else FontWeight.Normal
                                             )
                                         }
@@ -1384,8 +1606,8 @@ fun AnnualView(
                             modifier = Modifier.weight(1f),
                             value = "$autoCycleLength d",
                             label = if (isCycleCalculatedFromHistory) "Média auto" else "Padrão",
-                            bgColor = RoseLight,
-                            accentColor = RosePrimary
+                            bgColor = TodaySoftBg,
+                            accentColor = TodayAmber
                         )
                         StatMiniBox(
                             modifier = Modifier.weight(1f),
@@ -1769,7 +1991,7 @@ fun MonthlyView(
             }
         }
 
-        // 1. Calendário mensal com bolinhas coloridas sempre visíveis
+        // 1. Calendário mensal com cores totalmente distintas
         item {
             Card(
                 shape = RoundedCornerShape(22.dp),
@@ -1827,14 +2049,22 @@ fun MonthlyView(
                                                     isPeriod -> PeriodCoral
                                                     isPredictedPeriod -> PeriodSoftBg
                                                     isFertile -> FertileSoftBg
-                                                    isSelected && !menstrualEditMode -> RosePrimary
-                                                    isToday -> RoseLight
+                                                    isToday -> TodaySoftBg
+                                                    isSelected && !menstrualEditMode -> RoseLight
                                                     else -> Color.Transparent
                                                 }
                                             )
                                             .border(
-                                                width = if (isToday && !isPeriod) 1.5.dp else 0.dp,
-                                                color = if (isToday && !isPeriod) RosePrimary else Color.Transparent,
+                                                width = when {
+                                                    isToday -> 2.dp
+                                                    isSelected && !menstrualEditMode -> 1.5.dp
+                                                    else -> 0.dp
+                                                },
+                                                color = when {
+                                                    isToday -> TodayAmber
+                                                    isSelected && !menstrualEditMode -> RosePrimary
+                                                    else -> Color.Transparent
+                                                },
                                                 shape = CircleShape
                                             )
                                             .clickable {
@@ -1855,48 +2085,48 @@ fun MonthlyView(
                                                     isPeriod -> Color.White
                                                     isPredictedPeriod -> PeriodCoral
                                                     isFertile -> FertileSage
-                                                    isSelected && !menstrualEditMode -> Color.White
+                                                    isToday -> TodayAmber
+                                                    isSelected && !menstrualEditMode -> RosePrimary
                                                     else -> TextDark
                                                 }
                                             )
                                             if (hasTasks || hasMood || hasHabit) {
-                                                val hasDarkBg = isPeriod || (isSelected && !menstrualEditMode)
                                                 Row(
                                                     horizontalArrangement = Arrangement.spacedBy(2.dp),
                                                     modifier = Modifier
                                                         .padding(top = 1.dp)
                                                         .clip(CircleShape)
                                                         .background(
-                                                            if (hasDarkBg) Color.White.copy(alpha = 0.92f)
+                                                            if (isPeriod) Color.White.copy(alpha = 0.95f)
                                                             else Color.Transparent
                                                         )
                                                         .padding(
-                                                            horizontal = if (hasDarkBg) 3.dp else 0.dp,
-                                                            vertical = if (hasDarkBg) 1.dp else 0.dp
+                                                            horizontal = if (isPeriod) 3.dp else 0.dp,
+                                                            vertical = if (isPeriod) 1.dp else 0.dp
                                                         )
                                                 ) {
                                                     if (hasTasks) {
                                                         Box(
                                                             modifier = Modifier
-                                                                .size(4.5.dp)
+                                                                .size(5.dp)
                                                                 .clip(CircleShape)
-                                                                .background(RosePrimary)
+                                                                .background(TaskDotBlue)
                                                         )
                                                     }
                                                     if (hasHabit) {
                                                         Box(
                                                             modifier = Modifier
-                                                                .size(4.5.dp)
+                                                                .size(5.dp)
                                                                 .clip(CircleShape)
-                                                                .background(SageAccent)
+                                                                .background(HabitDotGreen)
                                                         )
                                                     }
                                                     if (hasMood) {
                                                         Box(
                                                             modifier = Modifier
-                                                                .size(4.5.dp)
+                                                                .size(5.dp)
                                                                 .clip(CircleShape)
-                                                                .background(MoodLilac)
+                                                                .background(MoodDotViolet)
                                                         )
                                                     }
                                                 }
@@ -1922,6 +2152,7 @@ fun MonthlyView(
                         LegendDot(color = PeriodCoral, label = "Menstruação")
                         LegendDot(color = PeriodSoftBg, borderColor = PeriodCoral, label = "Previsto")
                         LegendDot(color = FertileSoftBg, borderColor = FertileSage, label = "Fértil")
+                        LegendDot(color = TodaySoftBg, borderColor = TodayAmber, label = "Hoje")
                     }
                     Spacer(modifier = Modifier.height(6.dp))
                     Row(
@@ -1929,9 +2160,9 @@ fun MonthlyView(
                         horizontalArrangement = Arrangement.SpaceAround,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        LegendDot(color = RosePrimary, label = "Tarefas")
-                        LegendDot(color = SageAccent, label = "Hábitos")
-                        LegendDot(color = MoodLilac, label = "Humor")
+                        LegendDot(color = TaskDotBlue, label = "Tarefas")
+                        LegendDot(color = HabitDotGreen, label = "Hábitos")
+                        LegendDot(color = MoodDotViolet, label = "Humor")
                     }
                 }
             }
@@ -2063,7 +2294,7 @@ fun MonthlyView(
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Rounded.Mood, contentDescription = null, tint = MoodLilac, modifier = Modifier.size(20.dp))
+                        Icon(Icons.Rounded.Mood, contentDescription = null, tint = MoodDotViolet, modifier = Modifier.size(20.dp))
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
                             text = "Mapa de Humor de $monthName",
@@ -2091,7 +2322,7 @@ fun MonthlyView(
                                 Row(
                                     modifier = Modifier
                                         .clip(RoundedCornerShape(14.dp))
-                                        .background(RoseLight.copy(alpha = 0.6f))
+                                        .background(MoodDotViolet.copy(alpha = 0.1f))
                                         .padding(horizontal = 12.dp, vertical = 8.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
@@ -2102,7 +2333,7 @@ fun MonthlyView(
                                         Text(
                                             text = if (count == 1) "1 registro" else "$count registros",
                                             fontSize = 10.sp,
-                                            color = MoodLilac,
+                                            color = MoodDotViolet,
                                             fontWeight = FontWeight.SemiBold
                                         )
                                     }
@@ -2123,7 +2354,7 @@ fun MonthlyView(
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Rounded.AutoAwesome, contentDescription = null, tint = SageAccent, modifier = Modifier.size(20.dp))
+                        Icon(Icons.Rounded.AutoAwesome, contentDescription = null, tint = HabitDotGreen, modifier = Modifier.size(20.dp))
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
                             text = "Constância de Hábitos em $monthName",
@@ -2152,7 +2383,7 @@ fun MonthlyView(
                                         text = "$doneCount/$daysInMonth ($pct%)",
                                         fontSize = 12.sp,
                                         fontWeight = FontWeight.Bold,
-                                        color = SageAccent
+                                        color = HabitDotGreen
                                     )
                                 }
                                 Spacer(modifier = Modifier.height(4.dp))
@@ -2162,7 +2393,7 @@ fun MonthlyView(
                                         .fillMaxWidth()
                                         .height(6.dp)
                                         .clip(CircleShape),
-                                    color = SageAccent,
+                                    color = HabitDotGreen,
                                     trackColor = SageLight
                                 )
                             }
@@ -2439,9 +2670,9 @@ fun LegendDot(color: Color, borderColor: Color = color, label: String) {
                 .size(10.dp)
                 .clip(CircleShape)
                 .background(color)
-                .border(1.dp, borderColor, CircleShape)
+                .border(1.5.dp, borderColor, CircleShape)
         )
-        Spacer(modifier = Modifier.width(5.dp))
+        Spacer(modifier = Modifier.width(4.dp))
         Text(text = label, fontSize = 11.sp, color = TextMuted)
     }
 }
@@ -2605,7 +2836,6 @@ fun SingleDayUnifiedScrollPage(
     var undatedInputText by remember { mutableStateOf("") }
     var isUndatedExpanded by remember { mutableStateOf(true) }
 
-    // Estados da aba Lembretes (Medicações)
     var medNameInput by remember { mutableStateOf("") }
     var medDoseInput by remember { mutableStateOf("") }
     var medHour by remember { mutableIntStateOf(8) }
@@ -2709,14 +2939,15 @@ fun SingleDayUnifiedScrollPage(
                             Box(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(8.dp))
-                                    .background(RoseLight)
+                                    .background(TodaySoftBg)
+                                    .border(1.dp, TodayAmber, RoundedCornerShape(8.dp))
                                     .padding(horizontal = 6.dp, vertical = 2.dp)
                             ) {
                                 Text(
                                     text = "HOJE",
                                     fontSize = 10.sp,
                                     fontWeight = FontWeight.Bold,
-                                    color = RosePrimary
+                                    color = TodayAmber
                                 )
                             }
                         }
@@ -2731,7 +2962,7 @@ fun SingleDayUnifiedScrollPage(
                             text = "Voltar para hoje",
                             fontSize = 11.sp,
                             fontWeight = FontWeight.SemiBold,
-                            color = RosePrimary,
+                            color = TodayAmber,
                             modifier = Modifier
                                 .padding(top = 2.dp)
                                 .clickable { onGoToToday() }
@@ -4317,7 +4548,7 @@ fun LazyListScope.habitTrackerItems(
                                     text = weekDayShortLabels[idx],
                                     fontSize = 10.sp,
                                     fontWeight = if (isToday) FontWeight.Bold else FontWeight.Medium,
-                                    color = if (isToday) RosePrimary else TextMuted
+                                    color = if (isToday) TodayAmber else TextMuted
                                 )
                                 Spacer(modifier = Modifier.height(4.dp))
                                 Box(
@@ -4400,13 +4631,13 @@ fun LazyListScope.habitTrackerItems(
                                                 .background(
                                                     when {
                                                         isDone -> SageAccent
-                                                        isToday -> RoseLight
+                                                        isToday -> TodaySoftBg
                                                         else -> CardWhite
                                                     }
                                                 )
                                                 .border(
                                                     width = if (isToday && !isDone) 1.dp else 0.dp,
-                                                    color = if (isToday && !isDone) RosePrimary else Color.Transparent,
+                                                    color = if (isToday && !isDone) TodayAmber else Color.Transparent,
                                                     shape = RoundedCornerShape(8.dp)
                                                 )
                                                 .clickable {
@@ -4481,10 +4712,10 @@ fun LazyListScope.moodDiaryItems(
                         Column(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(14.dp))
-                                .background(if (isSelected) RoseLight else BgCream)
+                                .background(if (isSelected) MoodDotViolet.copy(alpha = 0.14f) else BgCream)
                                 .border(
                                     1.dp,
-                                    if (isSelected) RosePrimary else Color.Transparent,
+                                    if (isSelected) MoodDotViolet else Color.Transparent,
                                     RoundedCornerShape(14.dp)
                                 )
                                 .clickable { onSelectMood(mood) }
@@ -4507,7 +4738,7 @@ fun LazyListScope.moodDiaryItems(
                     minLines = 2,
                     shape = RoundedCornerShape(14.dp),
                     colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = RosePrimary,
+                        focusedBorderColor = MoodDotViolet,
                         unfocusedBorderColor = SandBeige
                     )
                 )
@@ -4530,7 +4761,7 @@ fun LazyListScope.moodDiaryItems(
                         }
                     },
                     modifier = Modifier.align(Alignment.End),
-                    colors = ButtonDefaults.buttonColors(containerColor = MoodLilac),
+                    colors = ButtonDefaults.buttonColors(containerColor = MoodDotViolet),
                     shape = RoundedCornerShape(12.dp)
                 ) {
                     Text("Salvar registro")
@@ -4559,7 +4790,7 @@ fun LazyListScope.moodDiaryItems(
                 shape = RoundedCornerShape(12.dp),
                 colors = FilterChipDefaults.filterChipColors(
                     containerColor = CardWhite,
-                    selectedContainerColor = MoodLilac,
+                    selectedContainerColor = MoodDotViolet,
                     selectedLabelColor = Color.White
                 )
             )
@@ -4576,7 +4807,7 @@ fun LazyListScope.moodDiaryItems(
                 shape = RoundedCornerShape(12.dp),
                 colors = FilterChipDefaults.filterChipColors(
                     containerColor = CardWhite,
-                    selectedContainerColor = MoodLilac,
+                    selectedContainerColor = MoodDotViolet,
                     selectedLabelColor = Color.White
                 )
             )
