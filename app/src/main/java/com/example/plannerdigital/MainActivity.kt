@@ -57,6 +57,10 @@ val BgCream = Color(0xFFFAF7F5)
 val CardWhite = Color(0xFFFFFFFF)
 val RosePrimary = Color(0xFFC87D87)
 val RoseLight = Color(0xFFF6E6E8)
+val PeriodCoral = Color(0xFFD96B78)
+val PeriodSoftBg = Color(0xFFFCE8EB)
+val FertileSage = Color(0xFF7CA382)
+val FertileSoftBg = Color(0xFFE5F2E7)
 val SageAccent = Color(0xFF8FA893)
 val SageLight = Color(0xFFE9F0EA)
 val SandBeige = Color(0xFFEFE9E4)
@@ -171,7 +175,8 @@ data class HabitItem(
 
 data class MoodEntry(
     val id: Long = System.nanoTime(),
-    val date: String,
+    val isoDate: String,
+    val displayDate: String,
     val moodEmoji: String,
     val moodLabel: String,
     val note: String
@@ -197,21 +202,44 @@ object GoogleCalendarSyncHelper {
         return readGranted && writeGranted
     }
 
-    private fun getPrimaryCalendarId(context: Context): Long? {
+    private fun getGoogleCalendarId(context: Context): Long? {
         val projection = arrayOf(
             CalendarContract.Calendars._ID,
-            CalendarContract.Calendars.IS_PRIMARY
+            CalendarContract.Calendars.ACCOUNT_TYPE,
+            CalendarContract.Calendars.IS_PRIMARY,
+            CalendarContract.Calendars.VISIBLE,
+            CalendarContract.Calendars.CALENDAR_ACCESS_LEVEL
         )
-        val uri = CalendarContract.Calendars.CONTENT_URI
-        context.contentResolver.query(uri, projection, null, null, null)?.use { cursor ->
+
+        val selection = "${CalendarContract.Calendars.CALENDAR_ACCESS_LEVEL} >= ?"
+        val selectionArgs = arrayOf(CalendarContract.Calendars.CAL_ACCESS_CONTRIBUTOR.toString())
+
+        context.contentResolver.query(
+            CalendarContract.Calendars.CONTENT_URI,
+            projection,
+            selection,
+            selectionArgs,
+            null
+        )?.use { cursor ->
+            var googlePrimaryId: Long? = null
+            var anyGoogleVisibleId: Long? = null
             var fallbackId: Long? = null
+
             while (cursor.moveToNext()) {
                 val id = cursor.getLong(0)
-                val isPrimary = cursor.getInt(1) == 1
-                if (isPrimary) return id
-                if (fallbackId == null) fallbackId = id
+                val accountType = cursor.getString(1) ?: ""
+                val isPrimary = cursor.getInt(2) == 1
+                val isVisible = cursor.getInt(3) == 1
+
+                if (accountType == "com.google" && isPrimary) {
+                    googlePrimaryId = id
+                } else if (accountType == "com.google" && isVisible && anyGoogleVisibleId == null) {
+                    anyGoogleVisibleId = id
+                } else if (isVisible && fallbackId == null) {
+                    fallbackId = id
+                }
             }
-            return fallbackId
+            return googlePrimaryId ?: anyGoogleVisibleId ?: fallbackId
         }
         return null
     }
@@ -262,8 +290,15 @@ object GoogleCalendarSyncHelper {
     }
 
     fun exportTaskToCalendar(context: Context, title: String, date: LocalDate): Long? {
-        if (!hasPermissions(context)) return null
-        val calendarId = getPrimaryCalendarId(context) ?: return null
+        if (!hasPermissions(context)) {
+            Toast.makeText(context, "Sem permissão de Agenda.", Toast.LENGTH_SHORT).show()
+            return null
+        }
+        val calendarId = getGoogleCalendarId(context)
+        if (calendarId == null) {
+            Toast.makeText(context, "Nenhuma conta Google Agenda encontrada.", Toast.LENGTH_LONG).show()
+            return null
+        }
 
         val startMillis = date.atTime(9, 0)
             .atZone(ZoneId.systemDefault())
@@ -283,7 +318,8 @@ object GoogleCalendarSyncHelper {
         return try {
             val uri = context.contentResolver.insert(CalendarContract.Events.CONTENT_URI, values)
             uri?.lastPathSegment?.toLongOrNull()
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Toast.makeText(context, "Erro ao salvar: ${e.message}", Toast.LENGTH_LONG).show()
             null
         }
     }
@@ -369,25 +405,27 @@ class PlannerStorage(context: Context) {
         list.forEach { entry ->
             val obj = JSONObject().apply {
                 put("id", entry.id)
-                put("date", entry.date)
+                put("isoDate", entry.isoDate)
+                put("displayDate", entry.displayDate)
                 put("moodEmoji", entry.moodEmoji)
                 put("moodLabel", entry.moodLabel)
                 put("note", entry.note)
             }
             array.put(obj)
         }
-        prefs.edit().putString("mood_entries", array.toString()).apply()
+        prefs.edit().putString("mood_entries_v2", array.toString()).apply()
     }
 
     fun loadMoods(defaultItems: List<MoodEntry>): List<MoodEntry> {
-        val raw = prefs.getString("mood_entries", null) ?: return defaultItems
+        val raw = prefs.getString("mood_entries_v2", null) ?: return defaultItems
         return try {
             val array = JSONArray(raw)
             List(array.length()) { i ->
                 val obj = array.getJSONObject(i)
                 MoodEntry(
                     id = obj.optLong("id", System.nanoTime() + i),
-                    date = obj.getString("date"),
+                    isoDate = obj.optString("isoDate", LocalDate.now().toString()),
+                    displayDate = obj.optString("displayDate", obj.optString("date", "")),
                     moodEmoji = obj.getString("moodEmoji"),
                     moodLabel = obj.getString("moodLabel"),
                     note = obj.getString("note")
@@ -429,6 +467,23 @@ class PlannerStorage(context: Context) {
             defaultItems
         }
     }
+
+    // Persistência do Calendário Menstrual
+    fun savePeriodDays(days: Set<String>) {
+        prefs.edit().putStringSet("menstrual_days", days).apply()
+    }
+
+    fun loadPeriodDays(): Set<String> {
+        return prefs.getStringSet("menstrual_days", emptySet()) ?: emptySet()
+    }
+
+    fun saveCycleLength(days: Int) {
+        prefs.edit().putInt("menstrual_cycle_length", days).apply()
+    }
+
+    fun loadCycleLength(): Int {
+        return prefs.getInt("menstrual_cycle_length", 28)
+    }
 }
 
 @Composable
@@ -440,19 +495,8 @@ fun PlannerMainScreen() {
     var viewMode by remember { mutableStateOf(PlannerViewMode.DIARIO) }
     var activeSection by remember { mutableStateOf(PlannerSection.TAREFAS) }
 
-    val dailyTasks = remember {
-        mutableStateListOf<CheckItem>().apply {
-            addAll(
-                storage.loadCheckList(
-                    "daily_tasks",
-                    listOf(
-                        CheckItem(text = "Revisar compromissos da semana", isDone = true),
-                        CheckItem(text = "Beber 2L de água ao longo do dia", isDone = false)
-                    )
-                )
-            )
-        }
-    }
+    val dailyTasksKey = "daily_tasks_$selectedDate"
+    val dailyTasks = remember { mutableStateListOf<CheckItem>() }
 
     val workTasks = remember {
         mutableStateListOf<CheckItem>().apply {
@@ -516,7 +560,8 @@ fun PlannerMainScreen() {
                 storage.loadMoods(
                     listOf(
                         MoodEntry(
-                            date = LocalDate.now().format(DateTimeFormatter.ofPattern("dd/MM")),
+                            isoDate = LocalDate.now().toString(),
+                            displayDate = LocalDate.now().format(DateTimeFormatter.ofPattern("dd/MM")),
                             moodEmoji = "🌸",
                             moodLabel = "Grata e tranquila",
                             note = "Manhã produtiva e organizada."
@@ -543,12 +588,20 @@ fun PlannerMainScreen() {
         }
     }
 
-    // Função de sincronização bidirecional
-    fun syncWithGoogleCalendar(showFeedback: Boolean = false) {
+    // Estados do Calendário Menstrual
+    val periodDays = remember {
+        mutableStateListOf<String>().apply {
+            addAll(storage.loadPeriodDays())
+        }
+    }
+    var cycleLength by remember { mutableIntStateOf(storage.loadCycleLength()) }
+
+    fun syncWithGoogleCalendar(targetDate: LocalDate, showFeedback: Boolean = false) {
         if (!GoogleCalendarSyncHelper.hasPermissions(context)) return
 
-        // 1. Importar eventos do Google Agenda da data selecionada para o app
-        val importedEvents = GoogleCalendarSyncHelper.importEventsForDate(context, selectedDate)
+        val keyForDate = "daily_tasks_$targetDate"
+
+        val importedEvents = GoogleCalendarSyncHelper.importEventsForDate(context, targetDate)
         var addedCount = 0
         importedEvents.forEach { eventItem ->
             val alreadyExists = dailyTasks.any {
@@ -561,20 +614,19 @@ fun PlannerMainScreen() {
             }
         }
 
-        // 2. Exportar tarefas do app que ainda não estão no Google Agenda
         var exportedCount = 0
         for (i in dailyTasks.indices) {
             val task = dailyTasks[i]
             if (task.calendarEventId == null && !task.isDone) {
-                val createdId = GoogleCalendarSyncHelper.exportTaskToCalendar(context, task.text, selectedDate)
+                val createdId = GoogleCalendarSyncHelper.exportTaskToCalendar(context, task.text, targetDate)
                 if (createdId != null) {
-                    dailyTasks[i] = task.copy(calendarEventId = createdId, tag = "Sincronizado")
+                    dailyTasks[i] = task.copy(calendarEventId = createdId, tag = "Google Agenda")
                     exportedCount++
                 }
             }
         }
 
-        storage.saveCheckList("daily_tasks", dailyTasks)
+        storage.saveCheckList(keyForDate, dailyTasks)
 
         if (showFeedback) {
             Toast.makeText(
@@ -590,7 +642,7 @@ fun PlannerMainScreen() {
     ) { permissions ->
         val granted = permissions.values.all { it }
         if (granted) {
-            syncWithGoogleCalendar(showFeedback = true)
+            syncWithGoogleCalendar(selectedDate, showFeedback = true)
         } else {
             Toast.makeText(
                 context,
@@ -600,10 +652,22 @@ fun PlannerMainScreen() {
         }
     }
 
-    // Sincroniza automaticamente ao abrir e sempre que mudar o dia selecionado
     LaunchedEffect(selectedDate) {
+        val currentKey = "daily_tasks_$selectedDate"
+        val defaultToday = if (selectedDate == LocalDate.now()) {
+            listOf(
+                CheckItem(text = "Revisar compromissos da semana", isDone = true),
+                CheckItem(text = "Beber 2L de água ao longo do dia", isDone = false)
+            )
+        } else {
+            emptyList()
+        }
+
+        dailyTasks.clear()
+        dailyTasks.addAll(storage.loadCheckList(currentKey, defaultToday))
+
         if (GoogleCalendarSyncHelper.hasPermissions(context)) {
-            syncWithGoogleCalendar(showFeedback = false)
+            syncWithGoogleCalendar(selectedDate, showFeedback = false)
         } else {
             permissionLauncher.launch(
                 arrayOf(
@@ -621,9 +685,13 @@ fun PlannerMainScreen() {
                 selectedDate = selectedDate,
                 viewMode = viewMode,
                 onViewModeChange = { viewMode = it },
+                onGoToToday = {
+                    selectedDate = LocalDate.now()
+                    viewMode = PlannerViewMode.DIARIO
+                },
                 onSyncGoogleCalendar = {
                     if (GoogleCalendarSyncHelper.hasPermissions(context)) {
-                        syncWithGoogleCalendar(showFeedback = true)
+                        syncWithGoogleCalendar(selectedDate, showFeedback = true)
                     } else {
                         permissionLauncher.launch(
                             arrayOf(
@@ -659,7 +727,22 @@ fun PlannerMainScreen() {
                             selectedDate = date
                             viewMode = PlannerViewMode.DIARIO
                         },
-                        onMonthChange = { newDate -> selectedDate = newDate }
+                        onMonthChange = { newDate -> selectedDate = newDate },
+                        periodDays = periodDays,
+                        onTogglePeriodDay = { date ->
+                            val iso = date.toString()
+                            if (periodDays.contains(iso)) {
+                                periodDays.remove(iso)
+                            } else {
+                                periodDays.add(iso)
+                            }
+                            storage.savePeriodDays(periodDays.toSet())
+                        },
+                        cycleLength = cycleLength,
+                        onCycleLengthChange = { newLen ->
+                            cycleLength = newLen
+                            storage.saveCycleLength(newLen)
+                        }
                     )
                 }
 
@@ -667,10 +750,11 @@ fun PlannerMainScreen() {
                     DailyView(
                         selectedDate = selectedDate,
                         onDateChange = { selectedDate = it },
+                        onGoToToday = { selectedDate = LocalDate.now() },
                         activeSection = activeSection,
                         onSectionChange = { activeSection = it },
                         dailyTasks = dailyTasks,
-                        onSaveDailyTasks = { storage.saveCheckList("daily_tasks", dailyTasks) },
+                        onSaveDailyTasks = { storage.saveCheckList(dailyTasksKey, dailyTasks) },
                         workTasks = workTasks,
                         onSaveWorkTasks = { storage.saveCheckList("work_tasks", workTasks) },
                         homeRoutines = homeRoutines,
@@ -718,11 +802,13 @@ fun PlannerHeader(
     selectedDate: LocalDate,
     viewMode: PlannerViewMode,
     onViewModeChange: (PlannerViewMode) -> Unit,
+    onGoToToday: () -> Unit,
     onSyncGoogleCalendar: () -> Unit
 ) {
     val localePt = Locale("pt", "BR")
     val monthName = selectedDate.month.getDisplayName(TextStyle.FULL, localePt)
         .replaceFirstChar { it.uppercase() }
+    val isToday = selectedDate == LocalDate.now()
 
     Surface(
         color = CardWhite,
@@ -740,7 +826,7 @@ fun PlannerHeader(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column {
+                Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = "Meu Planner",
                         fontSize = 13.sp,
@@ -750,32 +836,61 @@ fun PlannerHeader(
                     )
                     Text(
                         text = "$monthName ${selectedDate.year}",
-                        fontSize = 22.sp,
+                        fontSize = 21.sp,
                         fontWeight = FontWeight.Bold,
                         color = TextDark
                     )
                 }
 
-                FilledTonalButton(
-                    onClick = onSyncGoogleCalendar,
-                    colors = ButtonDefaults.filledTonalButtonColors(
-                        containerColor = RoseLight,
-                        contentColor = RosePrimary
-                    ),
-                    shape = RoundedCornerShape(14.dp),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Sync,
-                        contentDescription = "Sincronizar Agenda",
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                        text = "Sincronizar",
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
+                    // Atalho rápido para voltar para Hoje sempre que estiver em outra data
+                    if (!isToday || viewMode != PlannerViewMode.DIARIO) {
+                        OutlinedButton(
+                            onClick = onGoToToday,
+                            shape = RoundedCornerShape(14.dp),
+                            border = BorderStroke(1.dp, RosePrimary),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Today,
+                                contentDescription = "Voltar para Hoje",
+                                tint = RosePrimary,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = "Hoje",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = RosePrimary
+                            )
+                        }
+                    }
+
+                    FilledTonalButton(
+                        onClick = onSyncGoogleCalendar,
+                        colors = ButtonDefaults.filledTonalButtonColors(
+                            containerColor = RoseLight,
+                            contentColor = RosePrimary
+                        ),
+                        shape = RoundedCornerShape(14.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Sync,
+                            contentDescription = "Sincronizar Agenda",
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = "Agenda",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
                 }
             }
 
@@ -906,101 +1021,308 @@ fun AnnualView(
     }
 }
 
-// ==================== VISÃO MENSAL ====================
+// ==================== VISÃO MENSAL + CALENDÁRIO MENSTRUAL ====================
 @Composable
 fun MonthlyView(
     selectedDate: LocalDate,
     onDateSelected: (LocalDate) -> Unit,
-    onMonthChange: (LocalDate) -> Unit
+    onMonthChange: (LocalDate) -> Unit,
+    periodDays: List<String>,
+    onTogglePeriodDay: (LocalDate) -> Unit,
+    cycleLength: Int,
+    onCycleLengthChange: (Int) -> Unit
 ) {
     val yearMonth = YearMonth.from(selectedDate)
     val daysInMonth = yearMonth.lengthOfMonth()
     val firstDayOfWeek = yearMonth.atDay(1).dayOfWeek.value % 7
     val weekDays = listOf("Dom", "Seg", "Ter", "Qua", "Qui", "Sex", "Sáb")
 
-    Column(modifier = Modifier.padding(16.dp)) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(bottom = 12.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            IconButton(onClick = { onMonthChange(selectedDate.minusMonths(1)) }) {
-                Icon(Icons.Rounded.ChevronLeft, contentDescription = "Mês anterior", tint = RosePrimary)
-            }
-            Text(
-                text = "Toque em um dia para abrir o planner diário",
-                fontSize = 12.sp,
-                color = TextMuted
-            )
-            IconButton(onClick = { onMonthChange(selectedDate.plusMonths(1)) }) {
-                Icon(Icons.Rounded.ChevronRight, contentDescription = "Próximo mês", tint = RosePrimary)
+    // Alterna entre tocar para abrir o dia ou tocar para registrar menstruação
+    var menstrualEditMode by remember { mutableStateOf(false) }
+
+    // Cálculo de previsão do próximo ciclo baseado no início mais recente marcado
+    val parsedPeriodDates = remember(periodDays.toList()) {
+        periodDays.mapNotNull { runCatching { LocalDate.parse(it) }.getOrNull() }.sorted()
+    }
+
+    // Encontra o primeiro dia do último fluxo registrado (dia em que o dia anterior não estava marcado)
+    val lastCycleStart = remember(parsedPeriodDates) {
+        parsedPeriodDates.lastOrNull { d -> !parsedPeriodDates.contains(d.minusDays(1)) }
+    }
+
+    val predictedPeriodDates = remember(lastCycleStart, cycleLength) {
+        if (lastCycleStart == null) emptySet()
+        else {
+            val nextStart = lastCycleStart.plusDays(cycleLength.toLong())
+            (0L..4L).map { nextStart.plusDays(it) }.toSet()
+        }
+    }
+
+    val predictedFertileDates = remember(lastCycleStart, cycleLength) {
+        if (lastCycleStart == null) emptySet()
+        else {
+            val ovulationDay = lastCycleStart.plusDays((cycleLength - 14).toLong())
+            (-3L..1L).map { ovulationDay.plusDays(it) }.toSet()
+        }
+    }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        item {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                IconButton(onClick = { onMonthChange(selectedDate.minusMonths(1)) }) {
+                    Icon(Icons.Rounded.ChevronLeft, contentDescription = "Mês anterior", tint = RosePrimary)
+                }
+                Text(
+                    text = if (menstrualEditMode) "Toque nos dias de menstruação" else "Toque em um dia para abrir o planner",
+                    fontSize = 12.sp,
+                    fontWeight = if (menstrualEditMode) FontWeight.Bold else FontWeight.Normal,
+                    color = if (menstrualEditMode) PeriodCoral else TextMuted
+                )
+                IconButton(onClick = { onMonthChange(selectedDate.plusMonths(1)) }) {
+                    Icon(Icons.Rounded.ChevronRight, contentDescription = "Próximo mês", tint = RosePrimary)
+                }
             }
         }
 
-        Card(
-            shape = RoundedCornerShape(22.dp),
-            colors = CardDefaults.cardColors(containerColor = CardWhite),
-            border = BorderStroke(1.dp, SandBeige)
-        ) {
-            Column(modifier = Modifier.padding(14.dp)) {
-                Row(modifier = Modifier.fillMaxWidth()) {
-                    weekDays.forEach { day ->
-                        Text(
-                            text = day,
-                            modifier = Modifier.weight(1f),
-                            textAlign = TextAlign.Center,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = RosePrimary
-                        )
+        // Grade do Calendário Mensal
+        item {
+            Card(
+                shape = RoundedCornerShape(22.dp),
+                colors = CardDefaults.cardColors(containerColor = CardWhite),
+                border = BorderStroke(1.dp, if (menstrualEditMode) PeriodCoral else SandBeige)
+            ) {
+                Column(modifier = Modifier.padding(14.dp)) {
+                    Row(modifier = Modifier.fillMaxWidth()) {
+                        weekDays.forEach { day ->
+                            Text(
+                                text = day,
+                                modifier = Modifier.weight(1f),
+                                textAlign = TextAlign.Center,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = RosePrimary
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    val totalCells = firstDayOfWeek + daysInMonth
+                    val rows = (totalCells + 6) / 7
+
+                    for (row in 0 until rows) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 4.dp)
+                        ) {
+                            for (col in 0 until 7) {
+                                val cellIndex = row * 7 + col
+                                val dayNumber = cellIndex - firstDayOfWeek + 1
+                                if (dayNumber in 1..daysInMonth) {
+                                    val cellDate = yearMonth.atDay(dayNumber)
+                                    val isPeriod = parsedPeriodDates.contains(cellDate)
+                                    val isPredictedPeriod = !isPeriod && predictedPeriodDates.contains(cellDate)
+                                    val isFertile = !isPeriod && !isPredictedPeriod && predictedFertileDates.contains(cellDate)
+                                    val isSelected = cellDate == selectedDate
+                                    val isToday = cellDate == LocalDate.now()
+
+                                    Box(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .aspectRatio(1f)
+                                            .padding(2.dp)
+                                            .clip(CircleShape)
+                                            .background(
+                                                when {
+                                                    isPeriod -> PeriodCoral
+                                                    isPredictedPeriod -> PeriodSoftBg
+                                                    isFertile -> FertileSoftBg
+                                                    isSelected && !menstrualEditMode -> RosePrimary
+                                                    isToday -> RoseLight
+                                                    else -> Color.Transparent
+                                                }
+                                            )
+                                            .border(
+                                                width = if (isToday && !isPeriod) 1.5.dp else 0.dp,
+                                                color = if (isToday && !isPeriod) RosePrimary else Color.Transparent,
+                                                shape = CircleShape
+                                            )
+                                            .clickable {
+                                                if (menstrualEditMode) {
+                                                    onTogglePeriodDay(cellDate)
+                                                } else {
+                                                    onDateSelected(cellDate)
+                                                }
+                                            },
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                            Text(
+                                                text = dayNumber.toString(),
+                                                fontSize = 13.sp,
+                                                fontWeight = if (isPeriod || isSelected || isToday) FontWeight.Bold else FontWeight.Normal,
+                                                color = when {
+                                                    isPeriod -> Color.White
+                                                    isPredictedPeriod -> PeriodCoral
+                                                    isFertile -> FertileSage
+                                                    isSelected && !menstrualEditMode -> Color.White
+                                                    else -> TextDark
+                                                }
+                                            )
+                                            if (isPeriod) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .size(4.dp)
+                                                        .clip(CircleShape)
+                                                        .background(Color.White)
+                                                )
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    Spacer(modifier = Modifier.weight(1f))
+                                }
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+                    HorizontalDivider(color = SandBeige)
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    // Legenda visual do ciclo
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceAround,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        LegendDot(color = PeriodCoral, label = "Menstruação")
+                        LegendDot(color = PeriodSoftBg, borderColor = PeriodCoral, label = "Previsto")
+                        LegendDot(color = FertileSoftBg, borderColor = FertileSage, label = "Período fértil")
                     }
                 }
-                Spacer(modifier = Modifier.height(10.dp))
+            }
+        }
 
-                val totalCells = firstDayOfWeek + daysInMonth
-                val rows = (totalCells + 6) / 7
+        // Painel de Controle do Calendário Menstrual
+        item {
+            Card(
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(containerColor = CardWhite),
+                border = BorderStroke(1.dp, SandBeige)
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Box(
+                                modifier = Modifier
+                                    .size(36.dp)
+                                    .clip(CircleShape)
+                                    .background(PeriodSoftBg),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.WaterDrop,
+                                    contentDescription = "Ciclo Menstrual",
+                                    tint = PeriodCoral,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Column {
+                                Text(
+                                    text = "Calendário Menstrual",
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = TextDark
+                                )
+                                Text(
+                                    text = if (lastCycleStart != null) {
+                                        val nextDate = lastCycleStart.plusDays(cycleLength.toLong())
+                                        "Próximo ciclo previsto: ${nextDate.format(DateTimeFormatter.ofPattern("dd/MM"))}"
+                                    } else {
+                                        "Ative para marcar seus dias no calendário"
+                                    },
+                                    fontSize = 12.sp,
+                                    color = TextMuted
+                                )
+                            }
+                        }
+                    }
 
-                for (row in 0 until rows) {
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    // Botão para ativar/desativar marcação de dias no calendário
+                    Button(
+                        onClick = { menstrualEditMode = !menstrualEditMode },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = if (menstrualEditMode) PeriodCoral else PeriodSoftBg,
+                            contentColor = if (menstrualEditMode) Color.White else PeriodCoral
+                        )
+                    ) {
+                        Icon(
+                            imageVector = if (menstrualEditMode) Icons.Rounded.Check else Icons.Rounded.EditCalendar,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = if (menstrualEditMode) "Concluir marcação de dias" else "Marcar dias de menstruação",
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    // Ajuste de duração do ciclo
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(vertical = 4.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(BgCream)
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        for (col in 0 until 7) {
-                            val cellIndex = row * 7 + col
-                            val dayNumber = cellIndex - firstDayOfWeek + 1
-                            if (dayNumber in 1..daysInMonth) {
-                                val cellDate = yearMonth.atDay(dayNumber)
-                                val isSelected = cellDate == selectedDate
-                                val isToday = cellDate == LocalDate.now()
-
-                                Box(
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .aspectRatio(1f)
-                                        .padding(2.dp)
-                                        .clip(CircleShape)
-                                        .background(
-                                            when {
-                                                isSelected -> RosePrimary
-                                                isToday -> RoseLight
-                                                else -> Color.Transparent
-                                            }
-                                        )
-                                        .clickable { onDateSelected(cellDate) },
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Text(
-                                        text = dayNumber.toString(),
-                                        fontSize = 13.sp,
-                                        fontWeight = if (isSelected || isToday) FontWeight.Bold else FontWeight.Normal,
-                                        color = if (isSelected) Color.White else TextDark
-                                    )
-                                }
-                            } else {
-                                Spacer(modifier = Modifier.weight(1f))
+                        Text(
+                            text = "Duração média do ciclo:",
+                            fontSize = 13.sp,
+                            color = TextDark
+                        )
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            IconButton(
+                                onClick = { if (cycleLength > 20) onCycleLengthChange(cycleLength - 1) },
+                                modifier = Modifier.size(28.dp)
+                            ) {
+                                Icon(Icons.Rounded.Remove, contentDescription = "Diminuir", tint = RosePrimary, modifier = Modifier.size(16.dp))
+                            }
+                            Text(
+                                text = "$cycleLength dias",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = TextDark,
+                                modifier = Modifier.padding(horizontal = 8.dp)
+                            )
+                            IconButton(
+                                onClick = { if (cycleLength < 45) onCycleLengthChange(cycleLength + 1) },
+                                modifier = Modifier.size(28.dp)
+                            ) {
+                                Icon(Icons.Rounded.Add, contentDescription = "Aumentar", tint = RosePrimary, modifier = Modifier.size(16.dp))
                             }
                         }
                     }
@@ -1010,11 +1332,27 @@ fun MonthlyView(
     }
 }
 
+@Composable
+fun LegendDot(color: Color, borderColor: Color = color, label: String) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Box(
+            modifier = Modifier
+                .size(10.dp)
+                .clip(CircleShape)
+                .background(color)
+                .border(1.dp, borderColor, CircleShape)
+        )
+        Spacer(modifier = Modifier.width(5.dp))
+        Text(text = label, fontSize = 11.sp, color = TextMuted)
+    }
+}
+
 // ==================== VISÃO DIÁRIA (TOPO FIXO ATÉ O BANNER DA ABA) ====================
 @Composable
 fun DailyView(
     selectedDate: LocalDate,
     onDateChange: (LocalDate) -> Unit,
+    onGoToToday: () -> Unit,
     activeSection: PlannerSection,
     onSectionChange: (PlannerSection) -> Unit,
     dailyTasks: MutableList<CheckItem>,
@@ -1037,6 +1375,7 @@ fun DailyView(
     val dayOfWeekName = selectedDate.dayOfWeek.getDisplayName(TextStyle.FULL, localePt)
         .replaceFirstChar { it.uppercase() }
     val formattedDate = selectedDate.format(DateTimeFormatter.ofPattern("dd 'de' MMMM", localePt))
+    val isToday = selectedDate == LocalDate.now()
 
     Column(modifier = Modifier.fillMaxSize()) {
         // 1. Navegação do dia (FIXO)
@@ -1058,17 +1397,46 @@ fun DailyView(
             }
 
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Text(
-                    text = dayOfWeekName,
-                    fontSize = 16.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = TextDark
-                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = dayOfWeekName,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = TextDark
+                    )
+                    if (isToday) {
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(RoseLight)
+                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                        ) {
+                            Text(
+                                text = "HOJE",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = RosePrimary
+                            )
+                        }
+                    }
+                }
                 Text(
                     text = formattedDate,
                     fontSize = 13.sp,
                     color = TextMuted
                 )
+                if (!isToday) {
+                    Text(
+                        text = "Voltar para hoje",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = RosePrimary,
+                        modifier = Modifier
+                            .padding(top = 2.dp)
+                            .clickable { onGoToToday() }
+                    )
+                }
             }
 
             IconButton(
@@ -1128,7 +1496,7 @@ fun DailyView(
 
         Spacer(modifier = Modifier.height(8.dp))
 
-        // 3. Banner explicativo da aba selecionada (FIXO — último elemento fixo antes da área rolável)
+        // 3. Banner explicativo da aba selecionada (FIXO)
         Box(modifier = Modifier.padding(horizontal = 16.dp)) {
             SectionBanner(
                 title = activeSection.bannerTitle,
@@ -1219,7 +1587,6 @@ fun ChecklistSection(
         verticalArrangement = Arrangement.spacedBy(8.dp),
         contentPadding = PaddingValues(top = 4.dp, bottom = 28.dp)
     ) {
-        // Campo de inserção rola junto com os itens
         item {
             Row(
                 modifier = Modifier
@@ -1471,7 +1838,7 @@ fun HabitTrackerSection(
     }
 }
 
-// ==================== DIÁRIO DE SENTIMENTOS COM ROLAGEM UNIFICADA ====================
+// ==================== DIÁRIO DE SENTIMENTOS POR DATA + OPÇÃO VER TODOS ====================
 @Composable
 fun MoodDiarySection(
     selectedDate: LocalDate,
@@ -1488,13 +1855,20 @@ fun MoodDiarySection(
     )
     var selectedMood by remember { mutableStateOf(moods[0]) }
     var reflectionText by remember { mutableStateOf("") }
+    var showAllEntries by remember { mutableStateOf(false) }
+
+    val selectedIso = selectedDate.toString()
+    val filteredEntries = remember(entries.toList(), selectedIso, showAllEntries) {
+        if (showAllEntries) entries.toList()
+        else entries.filter { it.isoDate == selectedIso }
+    }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         verticalArrangement = Arrangement.spacedBy(10.dp),
         contentPadding = PaddingValues(top = 4.dp, bottom = 28.dp)
     ) {
-        // Cartão de registro rola junto com os registros salvos
+        // Cartão para novo registro na data selecionada
         item {
             Card(
                 modifier = Modifier.fillMaxWidth(),
@@ -1504,7 +1878,7 @@ fun MoodDiarySection(
             ) {
                 Column(modifier = Modifier.padding(14.dp)) {
                     Text(
-                        text = "Como você está se sentindo hoje?",
+                        text = "Como você está se sentindo em ${selectedDate.format(DateTimeFormatter.ofPattern("dd/MM"))}?",
                         fontSize = 14.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = TextDark
@@ -1558,7 +1932,8 @@ fun MoodDiarySection(
                                 entries.add(
                                     0,
                                     MoodEntry(
-                                        date = selectedDate.format(DateTimeFormatter.ofPattern("dd/MM")),
+                                        isoDate = selectedDate.toString(),
+                                        displayDate = selectedDate.format(DateTimeFormatter.ofPattern("dd/MM")),
                                         moodEmoji = selectedMood.first,
                                         moodLabel = selectedMood.second,
                                         note = reflectionText.trim()
@@ -1578,7 +1953,64 @@ fun MoodDiarySection(
             }
         }
 
-        items(entries, key = { it.id }) { entry ->
+        // Barra de filtro: Apenas este dia vs Ver todos
+        item {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                FilterChip(
+                    selected = !showAllEntries,
+                    onClick = { showAllEntries = false },
+                    label = {
+                        Text(
+                            text = "Este dia (${entries.count { it.isoDate == selectedIso }})",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    },
+                    shape = RoundedCornerShape(12.dp),
+                    colors = FilterChipDefaults.filterChipColors(
+                        containerColor = CardWhite,
+                        selectedContainerColor = Color(0xFFB8869B),
+                        selectedLabelColor = Color.White
+                    )
+                )
+                FilterChip(
+                    selected = showAllEntries,
+                    onClick = { showAllEntries = true },
+                    label = {
+                        Text(
+                            text = "Ver todos (${entries.size})",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    },
+                    shape = RoundedCornerShape(12.dp),
+                    colors = FilterChipDefaults.filterChipColors(
+                        containerColor = CardWhite,
+                        selectedContainerColor = Color(0xFFB8869B),
+                        selectedLabelColor = Color.White
+                    )
+                )
+            }
+        }
+
+        if (filteredEntries.isEmpty()) {
+            item {
+                Text(
+                    text = "Nenhum registro de sentimento para esta data.",
+                    fontSize = 13.sp,
+                    color = TextMuted,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 16.dp)
+                )
+            }
+        }
+
+        items(filteredEntries, key = { it.id }) { entry ->
             Card(
                 shape = RoundedCornerShape(16.dp),
                 colors = CardDefaults.cardColors(containerColor = CardWhite),
@@ -1606,7 +2038,7 @@ fun MoodDiarySection(
                             )
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Text(
-                                    text = entry.date,
+                                    text = entry.displayDate,
                                     fontSize = 12.sp,
                                     color = TextMuted
                                 )
@@ -1649,7 +2081,6 @@ fun NotesSection(
         verticalArrangement = Arrangement.spacedBy(10.dp),
         contentPadding = PaddingValues(top = 4.dp, bottom = 28.dp)
     ) {
-        // Cartão de nova nota rola junto com as notas salvas
         item {
             Card(
                 modifier = Modifier.fillMaxWidth(),
