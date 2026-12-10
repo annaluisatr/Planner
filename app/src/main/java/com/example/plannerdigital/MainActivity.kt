@@ -110,7 +110,7 @@ enum class PlannerSection(
     TAREFAS(
         "Tarefas",
         "Lista de Tarefas do Dia",
-        "Organize suas prioridades pessoais do dia",
+        "Organize suas prioridades do dia e pendências sem data",
         Icons.Rounded.CheckCircleOutline,
         RosePrimary
     ),
@@ -509,6 +509,21 @@ fun PlannerMainScreen() {
     var viewMode by remember { mutableStateOf(PlannerViewMode.DIARIO) }
     var activeSection by remember { mutableStateOf(PlannerSection.TAREFAS) }
 
+    // Lista global de tarefas sem data definida (persiste entre todos os dias)
+    val undatedTasks = remember {
+        mutableStateListOf<CheckItem>().apply {
+            addAll(
+                storage.loadCheckList(
+                    "undated_tasks",
+                    listOf(
+                        CheckItem(text = "Organizar documentos e arquivos"),
+                        CheckItem(text = "Agendar consulta de rotina")
+                    )
+                )
+            )
+        }
+    }
+
     val workTasks = remember {
         mutableStateListOf<CheckItem>().apply {
             addAll(
@@ -717,6 +732,8 @@ fun PlannerMainScreen() {
                         activeSection = activeSection,
                         onSectionChange = { activeSection = it },
                         storage = storage,
+                        undatedTasks = undatedTasks,
+                        onSaveUndatedTasks = { storage.saveCheckList("undated_tasks", undatedTasks) },
                         workTasks = workTasks,
                         onSaveWorkTasks = { storage.saveCheckList("work_tasks", workTasks) },
                         homeRoutines = homeRoutines,
@@ -874,7 +891,6 @@ fun AnnualView(
     val year = selectedDate.year
     val localePt = Locale("pt", "BR")
 
-    // Metas anuais por área da vida
     val annualGoalsKey = "annual_goals_$year"
     val annualGoals = remember(year) {
         mutableStateListOf<CheckItem>().apply {
@@ -894,13 +910,10 @@ fun AnnualView(
     var selectedLifeArea by remember { mutableStateOf(lifeAreas.first()) }
     var filterLifeArea by remember { mutableStateOf("Todas") }
 
-    // Datas importantes & aniversários
     var newDateTitle by remember { mutableStateOf("") }
     var newDateDay by remember { mutableStateOf("") }
     var newDateMonth by remember { mutableIntStateOf(selectedDate.monthValue) }
-    var newDateCategory by remember { mutableStateOf("Aniversário") }
 
-    // Memórias do ano (1 destaque por mês)
     val memories = remember(year) {
         mutableStateListOf<MonthlyMemoryItem>().apply {
             addAll(storage.loadMemories(year))
@@ -961,7 +974,6 @@ fun AnnualView(
         )
     }
 
-    // Cálculo anual real de ciclos menstruais
     val parsedYearPeriodDates = remember(periodDays.toList(), year) {
         periodDays.mapNotNull { runCatching { LocalDate.parse(it) }.getOrNull() }
             .filter { it.year == year }
@@ -984,7 +996,6 @@ fun AnnualView(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        // 1. Navegação de Ano + Grade de 12 Meses com indicadores
         item {
             Card(
                 shape = RoundedCornerShape(22.dp),
@@ -1103,7 +1114,6 @@ fun AnnualView(
             }
         }
 
-        // 2. Resumo Anual de Ciclos & Saúde
         item {
             Card(
                 shape = RoundedCornerShape(20.dp),
@@ -1174,7 +1184,6 @@ fun AnnualView(
             }
         }
 
-        // 3. Metas Anuais por Área da Vida
         item {
             Card(
                 shape = RoundedCornerShape(20.dp),
@@ -1259,7 +1268,6 @@ fun AnnualView(
 
                     Spacer(modifier = Modifier.height(10.dp))
 
-                    // Filtro de visualização das metas
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1328,7 +1336,6 @@ fun AnnualView(
             }
         }
 
-        // 4. Datas Importantes & Aniversários
         item {
             Card(
                 shape = RoundedCornerShape(20.dp),
@@ -1378,8 +1385,7 @@ fun AnnualView(
                                         ImportantDateItem(
                                             monthValue = newDateMonth,
                                             day = d,
-                                            title = newDateTitle.trim(),
-                                            category = newDateCategory
+                                            title = newDateTitle.trim()
                                         )
                                     )
                                     importantDates.sortWith(compareBy({ it.monthValue }, { it.day }))
@@ -1398,7 +1404,6 @@ fun AnnualView(
 
                     Spacer(modifier = Modifier.height(8.dp))
 
-                    // Seletor rápido de mês para a data importante
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1480,7 +1485,6 @@ fun AnnualView(
             }
         }
 
-        // 5. Linha do Tempo de Memórias / Melhores Momentos do Ano
         item {
             Card(
                 shape = RoundedCornerShape(20.dp),
@@ -1610,7 +1614,6 @@ fun MonthlyView(
 
     var menstrualEditMode by remember { mutableStateOf(false) }
 
-    // Metas do mês
     val monthlyGoalsKey = "monthly_goals_$monthPrefix"
     val monthlyGoals = remember(monthPrefix) {
         mutableStateListOf<CheckItem>().apply {
@@ -1624,7 +1627,6 @@ fun MonthlyView(
     }
     var newMonthlyGoal by remember { mutableStateOf("") }
 
-    // Controle financeiro simplificado / contas fixas do mês
     val monthlyBillsKey = "monthly_bills_$monthPrefix"
     val monthlyBills = remember(monthPrefix) {
         mutableStateListOf<FixedBillItem>().apply {
@@ -1643,7 +1645,6 @@ fun MonthlyView(
     var newBillAmount by remember { mutableStateOf("") }
     var newBillDue by remember { mutableStateOf("") }
 
-    // Dados do ciclo menstrual
     val parsedPeriodDates = remember(periodDays.toList()) {
         periodDays.mapNotNull { runCatching { LocalDate.parse(it) }.getOrNull() }.sorted()
     }
@@ -1665,7 +1666,6 @@ fun MonthlyView(
         }
     }
 
-    // Mapa de humor do mês
     val monthMoods = remember(moodEntries.toList(), monthPrefix) {
         moodEntries.filter { it.isoDate.startsWith(monthPrefix) }
     }
@@ -1701,7 +1701,7 @@ fun MonthlyView(
             }
         }
 
-        // 1. Calendário mensal com pontos indicadores de atividade diária
+        // 1. Calendário mensal com bolinhas coloridas sempre visíveis
         item {
             Card(
                 shape = RoundedCornerShape(22.dp),
@@ -1744,7 +1744,6 @@ fun MonthlyView(
                                     val isSelected = cellDate == selectedDate
                                     val isToday = cellDate == LocalDate.now()
 
-                                    // Indicadores de atividade no dia
                                     val hasTasks = remember(cellDate) { storage.hasDailyTasksForDate(cellDate) }
                                     val hasMood = monthMoods.any { it.isoDate == cellIso }
                                     val hasHabit = habits.any { it.completedDates.contains(cellIso) }
@@ -1793,32 +1792,43 @@ fun MonthlyView(
                                                 }
                                             )
                                             if (hasTasks || hasMood || hasHabit) {
+                                                val hasDarkBg = isPeriod || (isSelected && !menstrualEditMode)
                                                 Row(
                                                     horizontalArrangement = Arrangement.spacedBy(2.dp),
-                                                    modifier = Modifier.padding(top = 1.dp)
+                                                    modifier = Modifier
+                                                        .padding(top = 1.dp)
+                                                        .clip(CircleShape)
+                                                        .background(
+                                                            if (hasDarkBg) Color.White.copy(alpha = 0.92f)
+                                                            else Color.Transparent
+                                                        )
+                                                        .padding(
+                                                            horizontal = if (hasDarkBg) 3.dp else 0.dp,
+                                                            vertical = if (hasDarkBg) 1.dp else 0.dp
+                                                        )
                                                 ) {
                                                     if (hasTasks) {
                                                         Box(
                                                             modifier = Modifier
-                                                                .size(4.dp)
+                                                                .size(4.5.dp)
                                                                 .clip(CircleShape)
-                                                                .background(if (isPeriod || (isSelected && !menstrualEditMode)) Color.White else RosePrimary)
+                                                                .background(RosePrimary)
                                                         )
                                                     }
                                                     if (hasHabit) {
                                                         Box(
                                                             modifier = Modifier
-                                                                .size(4.dp)
+                                                                .size(4.5.dp)
                                                                 .clip(CircleShape)
-                                                                .background(if (isPeriod || (isSelected && !menstrualEditMode)) Color.White else SageAccent)
+                                                                .background(SageAccent)
                                                         )
                                                     }
                                                     if (hasMood) {
                                                         Box(
                                                             modifier = Modifier
-                                                                .size(4.dp)
+                                                                .size(4.5.dp)
                                                                 .clip(CircleShape)
-                                                                .background(if (isPeriod || (isSelected && !menstrualEditMode)) Color.White else MoodLilac)
+                                                                .background(MoodLilac)
                                                         )
                                                     }
                                                 }
@@ -2188,7 +2198,7 @@ fun MonthlyView(
             }
         }
 
-        // 6. Controle Financeiro Simplificado / Contas Fixas do Mês
+        // 6. Contas Fixas do Mês
         item {
             val totalAmount = monthlyBills.sumOf { it.amount }
             val paidAmount = monthlyBills.filter { it.isPaid }.sumOf { it.amount }
@@ -2200,21 +2210,15 @@ fun MonthlyView(
                 border = BorderStroke(1.dp, SandBeige)
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(Icons.Rounded.AccountBalanceWallet, contentDescription = null, tint = GoldWarm, modifier = Modifier.size(20.dp))
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = "Contas Fixas • $monthName",
-                                fontSize = 15.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = TextDark
-                            )
-                        }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Rounded.AccountBalanceWallet, contentDescription = null, tint = GoldWarm, modifier = Modifier.size(20.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "Contas Fixas • $monthName",
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = TextDark
+                        )
                     }
 
                     Spacer(modifier = Modifier.height(10.dp))
@@ -2380,6 +2384,8 @@ fun DailyViewWithPager(
     activeSection: PlannerSection,
     onSectionChange: (PlannerSection) -> Unit,
     storage: PlannerStorage,
+    undatedTasks: MutableList<CheckItem>,
+    onSaveUndatedTasks: () -> Unit,
     workTasks: MutableList<CheckItem>,
     onSaveWorkTasks: () -> Unit,
     homeRoutines: MutableList<CheckItem>,
@@ -2458,6 +2464,8 @@ fun DailyViewWithPager(
             onSectionChange = onSectionChange,
             dailyTasks = pageDailyTasks,
             onSaveDailyTasks = { storage.saveCheckList(dailyTasksKey, pageDailyTasks) },
+            undatedTasks = undatedTasks,
+            onSaveUndatedTasks = onSaveUndatedTasks,
             workTasks = workTasks,
             onSaveWorkTasks = onSaveWorkTasks,
             homeRoutines = homeRoutines,
@@ -2489,6 +2497,8 @@ fun SingleDayUnifiedScrollPage(
     onSectionChange: (PlannerSection) -> Unit,
     dailyTasks: MutableList<CheckItem>,
     onSaveDailyTasks: () -> Unit,
+    undatedTasks: MutableList<CheckItem>,
+    onSaveUndatedTasks: () -> Unit,
     workTasks: MutableList<CheckItem>,
     onSaveWorkTasks: () -> Unit,
     homeRoutines: MutableList<CheckItem>,
@@ -2513,6 +2523,8 @@ fun SingleDayUnifiedScrollPage(
     val isToday = pageDate == LocalDate.now()
 
     var simpleInputText by remember(activeSection, pageDate) { mutableStateOf("") }
+    var undatedInputText by remember { mutableStateOf("") }
+    var isUndatedExpanded by remember { mutableStateOf(true) }
 
     var shoppingInputText by remember { mutableStateOf("") }
     var selectedShoppingCat by remember { mutableStateOf(shoppingCategories.firstOrNull() ?: "Geral") }
@@ -2715,15 +2727,35 @@ fun SingleDayUnifiedScrollPage(
         }
 
         when (activeSection) {
-            PlannerSection.TAREFAS -> simpleChecklistItems(
-                placeholder = "Nova tarefa pessoal...",
-                accentColor = RosePrimary,
-                inputText = simpleInputText,
-                onInputChange = { simpleInputText = it },
-                items = dailyTasks,
-                onListChanged = onSaveDailyTasks,
-                onClearInput = { simpleInputText = "" }
-            )
+            PlannerSection.TAREFAS -> {
+                simpleChecklistItems(
+                    placeholder = "Nova tarefa para ${pageDate.format(DateTimeFormatter.ofPattern("dd/MM"))}...",
+                    accentColor = RosePrimary,
+                    inputText = simpleInputText,
+                    onInputChange = { simpleInputText = it },
+                    items = dailyTasks,
+                    onListChanged = onSaveDailyTasks,
+                    onClearInput = { simpleInputText = "" }
+                )
+
+                // Bloco recolhível: Tarefas sem data definida (Opção 2)
+                undatedTasksBlockItem(
+                    isExpanded = isUndatedExpanded,
+                    onToggleExpanded = { isUndatedExpanded = !isUndatedExpanded },
+                    inputText = undatedInputText,
+                    onInputChange = { undatedInputText = it },
+                    onClearInput = { undatedInputText = "" },
+                    undatedTasks = undatedTasks,
+                    onSaveUndatedTasks = onSaveUndatedTasks,
+                    targetDayLabel = if (isToday) "Hoje" else pageDate.format(DateTimeFormatter.ofPattern("dd/MM")),
+                    onMoveToCurrentDay = { task ->
+                        undatedTasks.remove(task)
+                        onSaveUndatedTasks()
+                        dailyTasks.add(0, task.copy(id = System.nanoTime()))
+                        onSaveDailyTasks()
+                    }
+                )
+            }
 
             PlannerSection.TRABALHO -> simpleChecklistItems(
                 placeholder = "Nova demanda de trabalho...",
@@ -2827,6 +2859,231 @@ fun SingleDayUnifiedScrollPage(
                 notes = notesList,
                 onNotesChanged = onSaveNotes
             )
+        }
+    }
+}
+
+// ==================== BLOCO RECOLHÍVEL DE TAREFAS SEM DATA DEFINIDA ====================
+fun LazyListScope.undatedTasksBlockItem(
+    isExpanded: Boolean,
+    onToggleExpanded: () -> Unit,
+    inputText: String,
+    onInputChange: (String) -> Unit,
+    onClearInput: () -> Unit,
+    undatedTasks: MutableList<CheckItem>,
+    onSaveUndatedTasks: () -> Unit,
+    targetDayLabel: String,
+    onMoveToCurrentDay: (CheckItem) -> Unit
+) {
+    item(key = "undated_tasks_collapsible_card") {
+        val pendingCount = undatedTasks.count { !it.isDone }
+
+        Card(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 6.dp),
+            shape = RoundedCornerShape(20.dp),
+            colors = CardDefaults.cardColors(containerColor = CardWhite),
+            border = BorderStroke(1.dp, RosePrimary.copy(alpha = 0.35f))
+        ) {
+            Column(modifier = Modifier.padding(14.dp)) {
+                // Cabeçalho clicável para recolher / expandir
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable { onToggleExpanded() }
+                        .padding(vertical = 4.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clip(CircleShape)
+                                .background(RoseLight),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Inbox,
+                                contentDescription = null,
+                                tint = RosePrimary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Column {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    text = "Para fazer quando der (Sem data)",
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = TextDark
+                                )
+                                if (pendingCount > 0) {
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(CircleShape)
+                                            .background(RosePrimary)
+                                            .padding(horizontal = 7.dp, vertical = 1.dp)
+                                    ) {
+                                        Text(
+                                            text = pendingCount.toString(),
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = Color.White
+                                        )
+                                    }
+                                }
+                            }
+                            Text(
+                                text = "Pendências gerais sem prazo definido",
+                                fontSize = 11.sp,
+                                color = TextMuted
+                            )
+                        }
+                    }
+
+                    Icon(
+                        imageVector = if (isExpanded) Icons.Rounded.KeyboardArrowUp else Icons.Rounded.KeyboardArrowDown,
+                        contentDescription = if (isExpanded) "Recolher" else "Expandir",
+                        tint = RosePrimary,
+                        modifier = Modifier.size(24.dp)
+                    )
+                }
+
+                if (isExpanded) {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    HorizontalDivider(color = SandBeige)
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    // Campo para adicionar nova tarefa sem data
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedTextField(
+                            value = inputText,
+                            onValueChange = onInputChange,
+                            placeholder = { Text("Nova tarefa sem data...", fontSize = 13.sp, color = TextMuted) },
+                            modifier = Modifier.weight(1f),
+                            singleLine = true,
+                            shape = RoundedCornerShape(14.dp),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedContainerColor = BgCream,
+                                unfocusedContainerColor = BgCream,
+                                focusedBorderColor = RosePrimary,
+                                unfocusedBorderColor = SandBeige
+                            )
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        FilledIconButton(
+                            onClick = {
+                                if (inputText.isNotBlank()) {
+                                    undatedTasks.add(0, CheckItem(text = inputText.trim()))
+                                    onClearInput()
+                                    onSaveUndatedTasks()
+                                }
+                            },
+                            modifier = Modifier.size(48.dp),
+                            shape = RoundedCornerShape(14.dp),
+                            colors = IconButtonDefaults.filledIconButtonColors(containerColor = RosePrimary)
+                        ) {
+                            Icon(Icons.Rounded.Add, contentDescription = "Adicionar pendência", tint = Color.White)
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    if (undatedTasks.isEmpty()) {
+                        Text(
+                            text = "Nenhuma tarefa sem data no momento.",
+                            fontSize = 12.sp,
+                            color = TextMuted,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 10.dp)
+                        )
+                    } else {
+                        undatedTasks.forEach { task ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 3.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(BgCream)
+                                    .padding(start = 4.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Checkbox(
+                                    checked = task.isDone,
+                                    onCheckedChange = { checked ->
+                                        val idx = undatedTasks.indexOf(task)
+                                        if (idx >= 0) {
+                                            undatedTasks[idx] = task.copy(isDone = checked)
+                                            onSaveUndatedTasks()
+                                        }
+                                    },
+                                    colors = CheckboxDefaults.colors(checkedColor = RosePrimary)
+                                )
+                                Text(
+                                    text = task.text,
+                                    fontSize = 13.sp,
+                                    color = if (task.isDone) TextMuted else TextDark,
+                                    textDecoration = if (task.isDone) TextDecoration.LineThrough else TextDecoration.None,
+                                    modifier = Modifier.weight(1f)
+                                )
+
+                                // Botão de 1 toque para agendar na data atual
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(RoseLight)
+                                        .clickable { onMoveToCurrentDay(task) }
+                                        .padding(horizontal = 8.dp, vertical = 5.dp)
+                                ) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.EventAvailable,
+                                            contentDescription = "Mover para $targetDayLabel",
+                                            tint = RosePrimary,
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text(
+                                            text = targetDayLabel,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = RosePrimary
+                                        )
+                                    }
+                                }
+
+                                IconButton(
+                                    onClick = {
+                                        undatedTasks.remove(task)
+                                        onSaveUndatedTasks()
+                                    },
+                                    modifier = Modifier.size(28.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Close,
+                                        contentDescription = "Excluir",
+                                        tint = TextMuted,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
