@@ -1,9 +1,21 @@
 package com.example.plannerdigital
 
+import android.Manifest
+import android.app.AlarmManager
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.TimePickerDialog
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -35,13 +47,19 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.ContextCompat
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 import java.time.DayOfWeek
 import java.time.LocalDate
+import java.time.LocalDateTime
+import java.time.LocalTime
 import java.time.Month
 import java.time.YearMonth
+import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.time.format.TextStyle
 import java.time.temporal.ChronoUnit
@@ -63,8 +81,167 @@ val SandBeige = Color(0xFFEFE9E4)
 val MoodLilac = Color(0xFFB8869B)
 val GoldWarm = Color(0xFFC99E76)
 val SlateBlue = Color(0xFF8A9AB8)
+val MedTeal = Color(0xFF6B9E9B)
+val MedSoftBg = Color(0xFFE5F2F1)
 val TextDark = Color(0xFF3E3636)
 val TextMuted = Color(0xFF8C7F7F)
+
+// ==================== RECEPTOR DE NOTIFICAÇÕES (MEDICAÇÕES & TAREFAS) ====================
+class PlannerReminderReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        val title = intent.getStringExtra("title") ?: "Lembrete do Planner"
+        val message = intent.getStringExtra("message") ?: "Você tem um compromisso agendado."
+        val isMedication = intent.getBooleanExtra("isMedication", false)
+        val reminderId = intent.getLongExtra("reminderId", System.currentTimeMillis())
+        val hour = intent.getIntExtra("hour", -1)
+        val minute = intent.getIntExtra("minute", -1)
+
+        val channelId = "planner_reminders_channel"
+        val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channel = NotificationChannel(
+                channelId,
+                "Lembretes de Medicações e Tarefas",
+                NotificationManager.IMPORTANCE_HIGH
+            ).apply {
+                description = "Alertas agendados no Meu Planner"
+                enableVibration(true)
+            }
+            manager.createNotificationChannel(channel)
+        }
+
+        val openAppIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val contentPendingIntent = PendingIntent.getActivity(
+            context,
+            reminderId.toInt(),
+            openAppIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val notification = NotificationCompat.Builder(context, channelId)
+            .setSmallIcon(android.R.drawable.ic_popup_reminder)
+            .setContentTitle(if (isMedication) "💊 Medicação: $title" else "⏰ Tarefa: $title")
+            .setContentText(message)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setAutoCancel(true)
+            .setContentIntent(contentPendingIntent)
+            .build()
+
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+        ) {
+            NotificationManagerCompat.from(context).notify(reminderId.toInt(), notification)
+        }
+
+        // Se for medicação diária recorrente, reagenda automaticamente para o dia seguinte no mesmo horário
+        if (isMedication && hour in 0..23 && minute in 0..59) {
+            ReminderScheduler.scheduleDailyMedication(
+                context = context,
+                id = reminderId,
+                title = title,
+                notes = message,
+                hour = hour,
+                minute = minute,
+                forceTomorrow = true
+            )
+        }
+    }
+}
+
+object ReminderScheduler {
+    fun scheduleDailyMedication(
+        context: Context,
+        id: Long,
+        title: String,
+        notes: String,
+        hour: Int,
+        minute: Int,
+        forceTomorrow: Boolean = false
+    ) {
+        val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+        var triggerTime = LocalDateTime.of(LocalDate.now(), LocalTime.of(hour, minute))
+        if (forceTomorrow || !triggerTime.isAfter(LocalDateTime.now())) {
+            triggerTime = triggerTime.plusDays(1)
+        }
+        val triggerMillis = triggerTime.atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
+
+        val intent = Intent(context, PlannerReminderReceiver::class.java).apply {
+            putExtra("title", title)
+            putExtra("message", notes.ifBlank { "Horário programado (${String.format("%02d:%02d", hour, minute)})" })
+            putExtra("isMedication", true)
+            putExtra("reminderId", id)
+            putExtra("hour", hour)
+            putExtra("minute", minute)
+        }
+
+        val pendingIntent = PendingIntent.getBroadcast(
+            context,
+            id.toInt(),
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        scheduleExactSafe(alarmManager, triggerMillis, pendingIntent)
+    }
+
+    fun scheduleOneTimeTask(
+        context: Context,
+        id: Long,
+        title: String,
+        date: LocalDate,
+        hour: Int,
+        minute: Int
+    ) {
+        val triggerDateTime = LocalDateTime.of(date, LocalTime.of(hour, minute))
+        if (!triggerDateTime.isAfter(LocalDateTime.now())) return
+
+        val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+        val triggerMillis = triggerDateTime.atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
+
+        val intent = Intent(context, PlannerReminderReceiver::class.java).apply {
+            putExtra("title", title)
+            putExtra("message", "Lembrete agendado para ${String.format("%02d:%02d", hour, minute)}")
+            putExtra("isMedication", false)
+            putExtra("reminderId", id)
+        }
+
+        val pendingIntent = PendingIntent.getBroadcast(
+            context,
+            id.toInt(),
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        scheduleExactSafe(alarmManager, triggerMillis, pendingIntent)
+    }
+
+    fun cancelReminder(context: Context, id: Long) {
+        val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+        val intent = Intent(context, PlannerReminderReceiver::class.java)
+        val pendingIntent = PendingIntent.getBroadcast(
+            context,
+            id.toInt(),
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        alarmManager.cancel(pendingIntent)
+    }
+
+    private fun scheduleExactSafe(alarmManager: AlarmManager, triggerMillis: Long, pendingIntent: PendingIntent) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !alarmManager.canScheduleExactAlarms()) {
+                alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerMillis, pendingIntent)
+            } else {
+                alarmManager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerMillis, pendingIntent)
+            }
+        } catch (_: SecurityException) {
+            alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerMillis, pendingIntent)
+        }
+    }
+}
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -100,6 +277,7 @@ enum class PlannerViewMode(val label: String, val icon: ImageVector) {
     ANUAL("Anual", Icons.Rounded.DateRange)
 }
 
+// Ordem das abas: Tarefas, Rotina da Casa, Hábitos, Sentimentos, Compras, Notas, Trabalho, Lembretes
 enum class PlannerSection(
     val title: String,
     val bannerTitle: String,
@@ -110,16 +288,9 @@ enum class PlannerSection(
     TAREFAS(
         "Tarefas",
         "Lista de Tarefas do Dia",
-        "Organize suas prioridades do dia e pendências sem data",
+        "Organize suas prioridades, horários e pendências sem data",
         Icons.Rounded.CheckCircleOutline,
         RosePrimary
-    ),
-    HABITOS(
-        "Hábitos",
-        "Habit Tracker",
-        "Acompanhe sua constância semanal e mensal",
-        Icons.Rounded.AutoAwesome,
-        SageAccent
     ),
     CASA(
         "Rotina da Casa",
@@ -128,19 +299,12 @@ enum class PlannerSection(
         Icons.Rounded.Home,
         GoldWarm
     ),
-    TRABALHO(
-        "Trabalho",
-        "Tarefas do Trabalho",
-        "Foco, reuniões e entregas profissionais",
-        Icons.Rounded.WorkOutline,
-        SlateBlue
-    ),
-    COMPRAS(
-        "Compras",
-        "Lista de Compras",
-        "Organize seus itens por categoria do mercado ou loja",
-        Icons.Rounded.ShoppingBag,
-        Color(0xFFD1889E)
+    HABITOS(
+        "Hábitos",
+        "Habit Tracker",
+        "Acompanhe sua constância semanal e mensal",
+        Icons.Rounded.AutoAwesome,
+        SageAccent
     ),
     SENTIMENTOS(
         "Sentimentos",
@@ -149,12 +313,33 @@ enum class PlannerSection(
         Icons.Rounded.FavoriteBorder,
         MoodLilac
     ),
+    COMPRAS(
+        "Compras",
+        "Lista de Compras",
+        "Organize seus itens por categoria do mercado ou loja",
+        Icons.Rounded.ShoppingBag,
+        Color(0xFFD1889E)
+    ),
     NOTAS(
         "Notas",
         "Notas & Lembretes",
         "Anote e organize suas ideias por categoria",
         Icons.Rounded.EditNote,
         Color(0xFF9C8E86)
+    ),
+    TRABALHO(
+        "Trabalho",
+        "Tarefas do Trabalho",
+        "Foco, reuniões e entregas profissionais",
+        Icons.Rounded.WorkOutline,
+        SlateBlue
+    ),
+    LEMBRETES(
+        "Lembretes",
+        "Medicações & Alertas",
+        "Receba notificações no horário certo para remédios e avisos",
+        Icons.Rounded.NotificationsActive,
+        MedTeal
     )
 }
 
@@ -162,7 +347,18 @@ data class CheckItem(
     val id: Long = System.nanoTime(),
     val text: String,
     val isDone: Boolean = false,
-    val tag: String = ""
+    val tag: String = "",
+    val reminderTime: String = ""
+)
+
+data class MedicationReminderItem(
+    val id: Long = System.nanoTime(),
+    val name: String,
+    val dosageOrNote: String = "",
+    val hour: Int,
+    val minute: Int,
+    val isActive: Boolean = true,
+    val takenDates: MutableList<String> = mutableStateListOf()
 )
 
 data class HabitItem(
@@ -196,18 +392,33 @@ data class FixedBillItem(
     val isPaid: Boolean = false
 )
 
-data class ImportantDateItem(
-    val id: Long = System.nanoTime(),
-    val monthValue: Int,
-    val day: Int,
-    val title: String,
-    val category: String = "Aniversário"
-)
-
 data class MonthlyMemoryItem(
     val monthValue: Int,
     val highlight: String
 )
+
+// ==================== CÁLCULO AUTOMÁTICO DO CICLO MENSTRUAL ====================
+fun calculateAutomaticCycleLength(periodDays: List<String>, fallbackLength: Int = 28): Pair<Int, Boolean> {
+    val sortedDates = periodDays
+        .mapNotNull { runCatching { LocalDate.parse(it) }.getOrNull() }
+        .distinct()
+        .sorted()
+
+    val cycleStarts = sortedDates.filter { d -> !sortedDates.contains(d.minusDays(1)) }
+    if (cycleStarts.size < 2) {
+        return fallbackLength to false
+    }
+
+    val intervals = cycleStarts
+        .zipWithNext { startA, startB -> ChronoUnit.DAYS.between(startA, startB).toInt() }
+        .filter { it in 18..55 }
+
+    return if (intervals.isEmpty()) {
+        fallbackLength to false
+    } else {
+        Math.round(intervals.average()).toInt() to true
+    }
+}
 
 // ==================== PERSISTÊNCIA LOCAL ====================
 class PlannerStorage(context: Context) {
@@ -237,6 +448,7 @@ class PlannerStorage(context: Context) {
                 put("text", item.text)
                 put("isDone", item.isDone)
                 put("tag", item.tag)
+                put("reminderTime", item.reminderTime)
             }
             array.put(obj)
         }
@@ -253,7 +465,53 @@ class PlannerStorage(context: Context) {
                     id = obj.optLong("id", System.nanoTime() + i),
                     text = obj.getString("text"),
                     isDone = obj.optBoolean("isDone", false),
-                    tag = obj.optString("tag", "")
+                    tag = obj.optString("tag", ""),
+                    reminderTime = obj.optString("reminderTime", "")
+                )
+            }
+        } catch (_: Exception) {
+            defaultItems
+        }
+    }
+
+    fun saveMedications(list: List<MedicationReminderItem>) {
+        val array = JSONArray()
+        list.forEach { med ->
+            val takenArr = JSONArray()
+            med.takenDates.forEach { takenArr.put(it) }
+            val obj = JSONObject().apply {
+                put("id", med.id)
+                put("name", med.name)
+                put("dosageOrNote", med.dosageOrNote)
+                put("hour", med.hour)
+                put("minute", med.minute)
+                put("isActive", med.isActive)
+                put("takenDates", takenArr)
+            }
+            array.put(obj)
+        }
+        prefs.edit().putString("medication_reminders_v1", array.toString()).apply()
+    }
+
+    fun loadMedications(defaultItems: List<MedicationReminderItem>): List<MedicationReminderItem> {
+        val raw = prefs.getString("medication_reminders_v1", null) ?: return defaultItems
+        return try {
+            val array = JSONArray(raw)
+            List(array.length()) { i ->
+                val obj = array.getJSONObject(i)
+                val takenJson = obj.optJSONArray("takenDates") ?: JSONArray()
+                val takenState = mutableStateListOf<String>()
+                for (t in 0 until takenJson.length()) {
+                    takenState.add(takenJson.getString(t))
+                }
+                MedicationReminderItem(
+                    id = obj.optLong("id", System.nanoTime() + i),
+                    name = obj.getString("name"),
+                    dosageOrNote = obj.optString("dosageOrNote", ""),
+                    hour = obj.getInt("hour"),
+                    minute = obj.getInt("minute"),
+                    isActive = obj.optBoolean("isActive", true),
+                    takenDates = takenState
                 )
             }
         } catch (_: Exception) {
@@ -307,40 +565,6 @@ class PlannerStorage(context: Context) {
                     amount = obj.optDouble("amount", 0.0),
                     dueDay = obj.optString("dueDay", ""),
                     isPaid = obj.optBoolean("isPaid", false)
-                )
-            }
-        } catch (_: Exception) {
-            defaultItems
-        }
-    }
-
-    fun saveImportantDates(list: List<ImportantDateItem>) {
-        val array = JSONArray()
-        list.forEach { item ->
-            val obj = JSONObject().apply {
-                put("id", item.id)
-                put("monthValue", item.monthValue)
-                put("day", item.day)
-                put("title", item.title)
-                put("category", item.category)
-            }
-            array.put(obj)
-        }
-        prefs.edit().putString("annual_important_dates", array.toString()).apply()
-    }
-
-    fun loadImportantDates(defaultItems: List<ImportantDateItem>): List<ImportantDateItem> {
-        val raw = prefs.getString("annual_important_dates", null) ?: return defaultItems
-        return try {
-            val array = JSONArray(raw)
-            List(array.length()) { i ->
-                val obj = array.getJSONObject(i)
-                ImportantDateItem(
-                    id = obj.optLong("id", System.nanoTime() + i),
-                    monthValue = obj.getInt("monthValue"),
-                    day = obj.getInt("day"),
-                    title = obj.getString("title"),
-                    category = obj.optString("category", "Aniversário")
                 )
             }
         } catch (_: Exception) {
@@ -490,14 +714,6 @@ class PlannerStorage(context: Context) {
     fun loadPeriodDays(): Set<String> {
         return prefs.getStringSet("menstrual_days", emptySet()) ?: emptySet()
     }
-
-    fun saveCycleLength(days: Int) {
-        prefs.edit().putInt("menstrual_cycle_length", days).apply()
-    }
-
-    fun loadCycleLength(): Int {
-        return prefs.getInt("menstrual_cycle_length", 28)
-    }
 }
 
 @Composable
@@ -505,11 +721,22 @@ fun PlannerMainScreen() {
     val context = LocalContext.current
     val storage = remember { PlannerStorage(context) }
 
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+        onResult = {}
+    )
+    LaunchedEffect(Unit) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+
     var selectedDate by remember { mutableStateOf(LocalDate.now()) }
     var viewMode by remember { mutableStateOf(PlannerViewMode.DIARIO) }
     var activeSection by remember { mutableStateOf(PlannerSection.TAREFAS) }
 
-    // Lista global de tarefas sem data definida (persiste entre todos os dias)
     val undatedTasks = remember {
         mutableStateListOf<CheckItem>().apply {
             addAll(
@@ -518,6 +745,24 @@ fun PlannerMainScreen() {
                     listOf(
                         CheckItem(text = "Organizar documentos e arquivos"),
                         CheckItem(text = "Agendar consulta de rotina")
+                    )
+                )
+            )
+        }
+    }
+
+    val medicationReminders = remember {
+        mutableStateListOf<MedicationReminderItem>().apply {
+            addAll(
+                storage.loadMedications(
+                    listOf(
+                        MedicationReminderItem(
+                            name = "Vitamina D / Suplemento",
+                            dosageOrNote = "1 cápsula após o café",
+                            hour = 8,
+                            minute = 30,
+                            isActive = false
+                        )
                     )
                 )
             )
@@ -642,18 +887,9 @@ fun PlannerMainScreen() {
             addAll(storage.loadPeriodDays())
         }
     }
-    var cycleLength by remember { mutableIntStateOf(storage.loadCycleLength()) }
 
-    val importantDates = remember {
-        mutableStateListOf<ImportantDateItem>().apply {
-            addAll(
-                storage.loadImportantDates(
-                    listOf(
-                        ImportantDateItem(monthValue = 8, day = 26, title = "Aniversário do Henrique", category = "Família")
-                    )
-                )
-            )
-        }
+    val (autoCycleLength, isCycleCalculatedFromHistory) = remember(periodDays.toList()) {
+        calculateAutomaticCycleLength(periodDays.toList())
     }
 
     Scaffold(
@@ -689,9 +925,8 @@ fun PlannerMainScreen() {
                         },
                         storage = storage,
                         periodDays = periodDays,
-                        cycleLength = cycleLength,
-                        importantDates = importantDates,
-                        onSaveImportantDates = { storage.saveImportantDates(importantDates) }
+                        autoCycleLength = autoCycleLength,
+                        isCycleCalculatedFromHistory = isCycleCalculatedFromHistory
                     )
                 }
 
@@ -716,11 +951,8 @@ fun PlannerMainScreen() {
                             }
                             storage.savePeriodDays(periodDays.toSet())
                         },
-                        cycleLength = cycleLength,
-                        onCycleLengthChange = { newLen ->
-                            cycleLength = newLen
-                            storage.saveCycleLength(newLen)
-                        }
+                        autoCycleLength = autoCycleLength,
+                        isCycleCalculatedFromHistory = isCycleCalculatedFromHistory
                     )
                 }
 
@@ -734,6 +966,8 @@ fun PlannerMainScreen() {
                         storage = storage,
                         undatedTasks = undatedTasks,
                         onSaveUndatedTasks = { storage.saveCheckList("undated_tasks", undatedTasks) },
+                        medicationReminders = medicationReminders,
+                        onSaveMedications = { storage.saveMedications(medicationReminders) },
                         workTasks = workTasks,
                         onSaveWorkTasks = { storage.saveCheckList("work_tasks", workTasks) },
                         homeRoutines = homeRoutines,
@@ -876,7 +1110,7 @@ fun PlannerHeader(
     }
 }
 
-// ==================== VISÃO ANUAL COMPLETA ====================
+// ==================== VISÃO ANUAL ====================
 @Composable
 fun AnnualView(
     selectedDate: LocalDate,
@@ -884,9 +1118,8 @@ fun AnnualView(
     onMonthSelected: (Month) -> Unit,
     storage: PlannerStorage,
     periodDays: List<String>,
-    cycleLength: Int,
-    importantDates: MutableList<ImportantDateItem>,
-    onSaveImportantDates: () -> Unit
+    autoCycleLength: Int,
+    isCycleCalculatedFromHistory: Boolean
 ) {
     val year = selectedDate.year
     val localePt = Locale("pt", "BR")
@@ -909,10 +1142,6 @@ fun AnnualView(
     var newGoalText by remember { mutableStateOf("") }
     var selectedLifeArea by remember { mutableStateOf(lifeAreas.first()) }
     var filterLifeArea by remember { mutableStateOf("Todas") }
-
-    var newDateTitle by remember { mutableStateOf("") }
-    var newDateDay by remember { mutableStateOf("") }
-    var newDateMonth by remember { mutableIntStateOf(selectedDate.monthValue) }
 
     val memories = remember(year) {
         mutableStateListOf<MonthlyMemoryItem>().apply {
@@ -982,14 +1211,6 @@ fun AnnualView(
     val cycleStartsInYear = remember(parsedYearPeriodDates) {
         parsedYearPeriodDates.filter { d -> !parsedYearPeriodDates.contains(d.minusDays(1)) }
     }
-    val averageRealCycle = remember(cycleStartsInYear, cycleLength) {
-        if (cycleStartsInYear.size < 2) cycleLength
-        else {
-            val diffs = cycleStartsInYear.zipWithNext { a, b -> ChronoUnit.DAYS.between(a, b).toInt() }
-                .filter { it in 18..50 }
-            if (diffs.isEmpty()) cycleLength else diffs.average().toInt()
-        }
-    }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -1038,12 +1259,11 @@ fun AnnualView(
                                         .replaceFirstChar { it.uppercase() }
                                     val taskCount = remember(year, month) { storage.countTasksInMonth(ym) }
                                     val hasMemory = memories.any { it.monthValue == month.value }
-                                    val datesInMonthCount = importantDates.count { it.monthValue == month.value }
 
                                     Card(
                                         modifier = Modifier
                                             .weight(1f)
-                                            .height(96.dp)
+                                            .height(94.dp)
                                             .clickable { onMonthSelected(month) },
                                         shape = RoundedCornerShape(16.dp),
                                         colors = CardDefaults.cardColors(
@@ -1071,23 +1291,13 @@ fun AnnualView(
                                                     fontWeight = FontWeight.Bold,
                                                     color = RosePrimary
                                                 )
-                                                Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-                                                    if (hasMemory) {
-                                                        Icon(
-                                                            imageVector = Icons.Rounded.Star,
-                                                            contentDescription = null,
-                                                            tint = GoldWarm,
-                                                            modifier = Modifier.size(12.dp)
-                                                        )
-                                                    }
-                                                    if (datesInMonthCount > 0) {
-                                                        Icon(
-                                                            imageVector = Icons.Rounded.Cake,
-                                                            contentDescription = null,
-                                                            tint = PeriodCoral,
-                                                            modifier = Modifier.size(12.dp)
-                                                        )
-                                                    }
+                                                if (hasMemory) {
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.Star,
+                                                        contentDescription = null,
+                                                        tint = GoldWarm,
+                                                        modifier = Modifier.size(13.dp)
+                                                    )
                                                 }
                                             }
                                             Text(
@@ -1114,6 +1324,7 @@ fun AnnualView(
             }
         }
 
+        // Saúde & Ciclos no Ano
         item {
             Card(
                 shape = RoundedCornerShape(20.dp),
@@ -1145,7 +1356,11 @@ fun AnnualView(
                                 color = TextDark
                             )
                             Text(
-                                text = "Histórico consolidado do seu calendário menstrual",
+                                text = if (isCycleCalculatedFromHistory) {
+                                    "Duração média calculada automaticamente pelos seus registros"
+                                } else {
+                                    "Marque 2 ou mais ciclos para cálculo automático da média"
+                                },
                                 fontSize = 11.sp,
                                 color = TextMuted
                             )
@@ -1167,8 +1382,8 @@ fun AnnualView(
                         )
                         StatMiniBox(
                             modifier = Modifier.weight(1f),
-                            value = "$averageRealCycle d",
-                            label = "Média real",
+                            value = "$autoCycleLength d",
+                            label = if (isCycleCalculatedFromHistory) "Média auto" else "Padrão",
                             bgColor = RoseLight,
                             accentColor = RosePrimary
                         )
@@ -1184,6 +1399,7 @@ fun AnnualView(
             }
         }
 
+        // Metas Anuais por Área da Vida
         item {
             Card(
                 shape = RoundedCornerShape(20.dp),
@@ -1336,155 +1552,7 @@ fun AnnualView(
             }
         }
 
-        item {
-            Card(
-                shape = RoundedCornerShape(20.dp),
-                colors = CardDefaults.cardColors(containerColor = CardWhite),
-                border = BorderStroke(1.dp, SandBeige)
-            ) {
-                Column(modifier = Modifier.padding(16.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Rounded.Cake, contentDescription = null, tint = PeriodCoral, modifier = Modifier.size(20.dp))
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            text = "Datas Importantes & Aniversários",
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = TextDark
-                        )
-                    }
-
-                    Spacer(modifier = Modifier.height(10.dp))
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        OutlinedTextField(
-                            value = newDateDay,
-                            onValueChange = { if (it.length <= 2) newDateDay = it.filter { c -> c.isDigit() } },
-                            placeholder = { Text("Dia", fontSize = 12.sp) },
-                            modifier = Modifier.width(64.dp),
-                            singleLine = true,
-                            shape = RoundedCornerShape(12.dp)
-                        )
-                        OutlinedTextField(
-                            value = newDateTitle,
-                            onValueChange = { newDateTitle = it },
-                            placeholder = { Text("Ex: Aniversário, Consulta...", fontSize = 13.sp) },
-                            modifier = Modifier.weight(1f),
-                            singleLine = true,
-                            shape = RoundedCornerShape(12.dp)
-                        )
-                        FilledIconButton(
-                            onClick = {
-                                val d = newDateDay.toIntOrNull()?.coerceIn(1, 31)
-                                if (d != null && newDateTitle.isNotBlank()) {
-                                    importantDates.add(
-                                        ImportantDateItem(
-                                            monthValue = newDateMonth,
-                                            day = d,
-                                            title = newDateTitle.trim()
-                                        )
-                                    )
-                                    importantDates.sortWith(compareBy({ it.monthValue }, { it.day }))
-                                    onSaveImportantDates()
-                                    newDateDay = ""
-                                    newDateTitle = ""
-                                }
-                            },
-                            modifier = Modifier.size(48.dp),
-                            shape = RoundedCornerShape(12.dp),
-                            colors = IconButtonDefaults.filledIconButtonColors(containerColor = PeriodCoral)
-                        ) {
-                            Icon(Icons.Rounded.Add, contentDescription = "Adicionar data", tint = Color.White)
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.height(8.dp))
-
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Month.entries.forEach { m ->
-                            val isSel = newDateMonth == m.value
-                            val shortM = m.getDisplayName(TextStyle.SHORT, localePt)
-                                .replace(".", "")
-                                .replaceFirstChar { it.uppercase() }
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(if (isSel) PeriodCoral else BgCream)
-                                    .clickable { newDateMonth = m.value }
-                                    .padding(horizontal = 8.dp, vertical = 4.dp)
-                            ) {
-                                Text(
-                                    text = shortM,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = if (isSel) Color.White else TextDark
-                                )
-                            }
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.height(10.dp))
-
-                    importantDates.forEach { item ->
-                        val mShort = Month.of(item.monthValue).getDisplayName(TextStyle.SHORT, localePt)
-                            .replace(".", "")
-                            .replaceFirstChar { it.uppercase() }
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(vertical = 4.dp)
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(BgCream)
-                                .padding(horizontal = 12.dp, vertical = 8.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
-                                Box(
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .background(PeriodSoftBg)
-                                        .padding(horizontal = 8.dp, vertical = 4.dp)
-                                ) {
-                                    Text(
-                                        text = "${String.format("%02d", item.day)}/$mShort",
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = PeriodCoral
-                                    )
-                                }
-                                Spacer(modifier = Modifier.width(10.dp))
-                                Text(
-                                    text = item.title,
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    color = TextDark
-                                )
-                            }
-                            IconButton(
-                                onClick = {
-                                    importantDates.remove(item)
-                                    onSaveImportantDates()
-                                },
-                                modifier = Modifier.size(24.dp)
-                            ) {
-                                Icon(Icons.Rounded.Close, contentDescription = "Excluir", tint = TextMuted, modifier = Modifier.size(16.dp))
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
+        // Memórias & Destaques dos 12 Meses
         item {
             Card(
                 shape = RoundedCornerShape(20.dp),
@@ -1599,8 +1667,8 @@ fun MonthlyView(
     moodEntries: List<MoodEntry>,
     periodDays: List<String>,
     onTogglePeriodDay: (LocalDate) -> Unit,
-    cycleLength: Int,
-    onCycleLengthChange: (Int) -> Unit
+    autoCycleLength: Int,
+    isCycleCalculatedFromHistory: Boolean
 ) {
     val yearMonth = YearMonth.from(selectedDate)
     val daysInMonth = yearMonth.lengthOfMonth()
@@ -1651,17 +1719,17 @@ fun MonthlyView(
     val lastCycleStart = remember(parsedPeriodDates) {
         parsedPeriodDates.lastOrNull { d -> !parsedPeriodDates.contains(d.minusDays(1)) }
     }
-    val predictedPeriodDates = remember(lastCycleStart, cycleLength) {
+    val predictedPeriodDates = remember(lastCycleStart, autoCycleLength) {
         if (lastCycleStart == null) emptySet()
         else {
-            val nextStart = lastCycleStart.plusDays(cycleLength.toLong())
+            val nextStart = lastCycleStart.plusDays(autoCycleLength.toLong())
             (0L..4L).map { nextStart.plusDays(it) }.toSet()
         }
     }
-    val predictedFertileDates = remember(lastCycleStart, cycleLength) {
+    val predictedFertileDates = remember(lastCycleStart, autoCycleLength) {
         if (lastCycleStart == null) emptySet()
         else {
-            val ovulationDay = lastCycleStart.plusDays((cycleLength - 14).toLong())
+            val ovulationDay = lastCycleStart.plusDays((autoCycleLength - 14).toLong())
             (-3L..1L).map { ovulationDay.plusDays(it) }.toSet()
         }
     }
@@ -1869,7 +1937,7 @@ fun MonthlyView(
             }
         }
 
-        // 2. Calendário Menstrual
+        // 2. Calendário Menstrual com média automática
         item {
             Card(
                 shape = RoundedCornerShape(20.dp),
@@ -1905,7 +1973,7 @@ fun MonthlyView(
                             )
                             Text(
                                 text = if (lastCycleStart != null) {
-                                    val nextDate = lastCycleStart.plusDays(cycleLength.toLong())
+                                    val nextDate = lastCycleStart.plusDays(autoCycleLength.toLong())
                                     "Próximo ciclo previsto: ${nextDate.format(DateTimeFormatter.ofPattern("dd/MM"))}"
                                 } else {
                                     "Ative para marcar seus dias no calendário"
@@ -1947,35 +2015,39 @@ fun MonthlyView(
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(12.dp))
                             .background(BgCream)
-                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(
-                            text = "Duração média do ciclo:",
-                            fontSize = 13.sp,
-                            color = TextDark
-                        )
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            IconButton(
-                                onClick = { if (cycleLength > 20) onCycleLengthChange(cycleLength - 1) },
-                                modifier = Modifier.size(28.dp)
-                            ) {
-                                Icon(Icons.Rounded.Remove, contentDescription = "Diminuir", tint = RosePrimary, modifier = Modifier.size(16.dp))
-                            }
+                        Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "$cycleLength dias",
+                                text = "Duração média do ciclo:",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = TextDark
+                            )
+                            Text(
+                                text = if (isCycleCalculatedFromHistory) {
+                                    "Calculada automaticamente pelo seu histórico"
+                                } else {
+                                    "Padrão inicial (atualiza sozinha após o 2º ciclo)"
+                                },
+                                fontSize = 10.sp,
+                                color = TextMuted
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(PeriodSoftBg)
+                                .padding(horizontal = 10.dp, vertical = 5.dp)
+                        ) {
+                            Text(
+                                text = "$autoCycleLength dias",
                                 fontSize = 13.sp,
                                 fontWeight = FontWeight.Bold,
-                                color = TextDark,
-                                modifier = Modifier.padding(horizontal = 8.dp)
+                                color = PeriodCoral
                             )
-                            IconButton(
-                                onClick = { if (cycleLength < 45) onCycleLengthChange(cycleLength + 1) },
-                                modifier = Modifier.size(28.dp)
-                            ) {
-                                Icon(Icons.Rounded.Add, contentDescription = "Aumentar", tint = RosePrimary, modifier = Modifier.size(16.dp))
-                            }
                         }
                     }
                 }
@@ -2386,6 +2458,8 @@ fun DailyViewWithPager(
     storage: PlannerStorage,
     undatedTasks: MutableList<CheckItem>,
     onSaveUndatedTasks: () -> Unit,
+    medicationReminders: MutableList<MedicationReminderItem>,
+    onSaveMedications: () -> Unit,
     workTasks: MutableList<CheckItem>,
     onSaveWorkTasks: () -> Unit,
     homeRoutines: MutableList<CheckItem>,
@@ -2466,6 +2540,8 @@ fun DailyViewWithPager(
             onSaveDailyTasks = { storage.saveCheckList(dailyTasksKey, pageDailyTasks) },
             undatedTasks = undatedTasks,
             onSaveUndatedTasks = onSaveUndatedTasks,
+            medicationReminders = medicationReminders,
+            onSaveMedications = onSaveMedications,
             workTasks = workTasks,
             onSaveWorkTasks = onSaveWorkTasks,
             homeRoutines = homeRoutines,
@@ -2499,6 +2575,8 @@ fun SingleDayUnifiedScrollPage(
     onSaveDailyTasks: () -> Unit,
     undatedTasks: MutableList<CheckItem>,
     onSaveUndatedTasks: () -> Unit,
+    medicationReminders: MutableList<MedicationReminderItem>,
+    onSaveMedications: () -> Unit,
     workTasks: MutableList<CheckItem>,
     onSaveWorkTasks: () -> Unit,
     homeRoutines: MutableList<CheckItem>,
@@ -2516,6 +2594,7 @@ fun SingleDayUnifiedScrollPage(
     noteCategories: MutableList<String>,
     onSaveNoteCategories: () -> Unit
 ) {
+    val context = LocalContext.current
     val localePt = Locale("pt", "BR")
     val dayOfWeekName = pageDate.dayOfWeek.getDisplayName(TextStyle.FULL, localePt)
         .replaceFirstChar { it.uppercase() }
@@ -2525,6 +2604,12 @@ fun SingleDayUnifiedScrollPage(
     var simpleInputText by remember(activeSection, pageDate) { mutableStateOf("") }
     var undatedInputText by remember { mutableStateOf("") }
     var isUndatedExpanded by remember { mutableStateOf(true) }
+
+    // Estados da aba Lembretes (Medicações)
+    var medNameInput by remember { mutableStateOf("") }
+    var medDoseInput by remember { mutableStateOf("") }
+    var medHour by remember { mutableIntStateOf(8) }
+    var medMinute by remember { mutableIntStateOf(0) }
 
     var shoppingInputText by remember { mutableStateOf("") }
     var selectedShoppingCat by remember { mutableStateOf(shoppingCategories.firstOrNull() ?: "Geral") }
@@ -2728,7 +2813,9 @@ fun SingleDayUnifiedScrollPage(
 
         when (activeSection) {
             PlannerSection.TAREFAS -> {
-                simpleChecklistItems(
+                dailyTasksWithRemindersItems(
+                    context = context,
+                    pageDate = pageDate,
                     placeholder = "Nova tarefa para ${pageDate.format(DateTimeFormatter.ofPattern("dd/MM"))}...",
                     accentColor = RosePrimary,
                     inputText = simpleInputText,
@@ -2738,7 +2825,6 @@ fun SingleDayUnifiedScrollPage(
                     onClearInput = { simpleInputText = "" }
                 )
 
-                // Bloco recolhível: Tarefas sem data definida (Opção 2)
                 undatedTasksBlockItem(
                     isExpanded = isUndatedExpanded,
                     onToggleExpanded = { isUndatedExpanded = !isUndatedExpanded },
@@ -2757,16 +2843,6 @@ fun SingleDayUnifiedScrollPage(
                 )
             }
 
-            PlannerSection.TRABALHO -> simpleChecklistItems(
-                placeholder = "Nova demanda de trabalho...",
-                accentColor = SlateBlue,
-                inputText = simpleInputText,
-                onInputChange = { simpleInputText = it },
-                items = workTasks,
-                onListChanged = onSaveWorkTasks,
-                onClearInput = { simpleInputText = "" }
-            )
-
             PlannerSection.CASA -> simpleChecklistItems(
                 placeholder = "Adicionar cuidado com a casa...",
                 accentColor = GoldWarm,
@@ -2775,6 +2851,31 @@ fun SingleDayUnifiedScrollPage(
                 items = homeRoutines,
                 onListChanged = onSaveHomeRoutines,
                 onClearInput = { simpleInputText = "" }
+            )
+
+            PlannerSection.HABITOS -> habitTrackerItems(
+                selectedDate = pageDate,
+                newHabitName = newHabitName,
+                onNewHabitNameChange = { newHabitName = it },
+                onClearHabitInput = { newHabitName = "" },
+                consistencyMode = habitConsistencyMode,
+                onConsistencyModeChange = { habitConsistencyMode = it },
+                habits = habits,
+                onHabitsChanged = onSaveHabits
+            )
+
+            PlannerSection.SENTIMENTOS -> moodDiaryItems(
+                selectedDate = pageDate,
+                moods = moods,
+                selectedMood = selectedMood,
+                onSelectMood = { selectedMood = it },
+                reflectionText = reflectionText,
+                onReflectionChange = { reflectionText = it },
+                onClearReflection = { reflectionText = "" },
+                showAllEntries = showAllMoodEntries,
+                onToggleShowAll = { showAllMoodEntries = it },
+                entries = moodEntries,
+                onMoodsChanged = onSaveMoods
             )
 
             PlannerSection.COMPRAS -> shoppingItems(
@@ -2802,31 +2903,6 @@ fun SingleDayUnifiedScrollPage(
                 },
                 items = shoppingList,
                 onListChanged = onSaveShoppingList
-            )
-
-            PlannerSection.HABITOS -> habitTrackerItems(
-                selectedDate = pageDate,
-                newHabitName = newHabitName,
-                onNewHabitNameChange = { newHabitName = it },
-                onClearHabitInput = { newHabitName = "" },
-                consistencyMode = habitConsistencyMode,
-                onConsistencyModeChange = { habitConsistencyMode = it },
-                habits = habits,
-                onHabitsChanged = onSaveHabits
-            )
-
-            PlannerSection.SENTIMENTOS -> moodDiaryItems(
-                selectedDate = pageDate,
-                moods = moods,
-                selectedMood = selectedMood,
-                onSelectMood = { selectedMood = it },
-                reflectionText = reflectionText,
-                onReflectionChange = { reflectionText = it },
-                onClearReflection = { reflectionText = "" },
-                showAllEntries = showAllMoodEntries,
-                onToggleShowAll = { showAllMoodEntries = it },
-                entries = moodEntries,
-                onMoodsChanged = onSaveMoods
             )
 
             PlannerSection.NOTAS -> notesItems(
@@ -2859,6 +2935,565 @@ fun SingleDayUnifiedScrollPage(
                 notes = notesList,
                 onNotesChanged = onSaveNotes
             )
+
+            PlannerSection.TRABALHO -> simpleChecklistItems(
+                placeholder = "Nova demanda de trabalho...",
+                accentColor = SlateBlue,
+                inputText = simpleInputText,
+                onInputChange = { simpleInputText = it },
+                items = workTasks,
+                onListChanged = onSaveWorkTasks,
+                onClearInput = { simpleInputText = "" }
+            )
+
+            PlannerSection.LEMBRETES -> medicationRemindersItems(
+                context = context,
+                pageDate = pageDate,
+                medNameInput = medNameInput,
+                onMedNameChange = { medNameInput = it },
+                medDoseInput = medDoseInput,
+                onMedDoseChange = { medDoseInput = it },
+                medHour = medHour,
+                medMinute = medMinute,
+                onTimePicked = { h, m ->
+                    medHour = h
+                    medMinute = m
+                },
+                onClearInputs = {
+                    medNameInput = ""
+                    medDoseInput = ""
+                },
+                medications = medicationReminders,
+                onMedicationsChanged = onSaveMedications,
+                scheduledDailyTasks = dailyTasks.filter { it.reminderTime.isNotEmpty() },
+                onClearTaskReminder = { task ->
+                    ReminderScheduler.cancelReminder(context, task.id)
+                    val idx = dailyTasks.indexOf(task)
+                    if (idx >= 0) {
+                        dailyTasks[idx] = task.copy(reminderTime = "")
+                        onSaveDailyTasks()
+                    }
+                }
+            )
+        }
+    }
+}
+
+// ==================== TAREFAS DO DIA COM SININHO DE LEMBRETE ====================
+fun LazyListScope.dailyTasksWithRemindersItems(
+    context: Context,
+    pageDate: LocalDate,
+    placeholder: String,
+    accentColor: Color,
+    inputText: String,
+    onInputChange: (String) -> Unit,
+    items: MutableList<CheckItem>,
+    onListChanged: () -> Unit,
+    onClearInput: () -> Unit
+) {
+    item(key = "daily_task_input") {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            OutlinedTextField(
+                value = inputText,
+                onValueChange = onInputChange,
+                placeholder = { Text(placeholder, fontSize = 13.sp, color = TextMuted) },
+                modifier = Modifier.weight(1f),
+                singleLine = true,
+                shape = RoundedCornerShape(16.dp),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedContainerColor = CardWhite,
+                    unfocusedContainerColor = CardWhite,
+                    focusedBorderColor = accentColor,
+                    unfocusedBorderColor = SandBeige
+                )
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            FilledIconButton(
+                onClick = {
+                    if (inputText.isNotBlank()) {
+                        items.add(0, CheckItem(text = inputText.trim()))
+                        onClearInput()
+                        onListChanged()
+                    }
+                },
+                modifier = Modifier.size(50.dp),
+                shape = RoundedCornerShape(16.dp),
+                colors = IconButtonDefaults.filledIconButtonColors(containerColor = accentColor)
+            ) {
+                Icon(Icons.Rounded.Add, contentDescription = "Adicionar", tint = Color.White)
+            }
+        }
+    }
+
+    items(items, key = { it.id }) { item ->
+        Card(
+            modifier = Modifier.padding(horizontal = 16.dp),
+            shape = RoundedCornerShape(16.dp),
+            colors = CardDefaults.cardColors(containerColor = CardWhite),
+            border = BorderStroke(1.dp, SandBeige)
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Checkbox(
+                    checked = item.isDone,
+                    onCheckedChange = { checked ->
+                        val idx = items.indexOf(item)
+                        if (idx >= 0) {
+                            items[idx] = item.copy(isDone = checked)
+                            if (checked && item.reminderTime.isNotEmpty()) {
+                                ReminderScheduler.cancelReminder(context, item.id)
+                            }
+                            onListChanged()
+                        }
+                    },
+                    colors = CheckboxDefaults.colors(checkedColor = accentColor)
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = item.text,
+                        fontSize = 14.sp,
+                        color = if (item.isDone) TextMuted else TextDark,
+                        textDecoration = if (item.isDone) TextDecoration.LineThrough else TextDecoration.None
+                    )
+                    if (item.reminderTime.isNotEmpty()) {
+                        Spacer(modifier = Modifier.height(3.dp))
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(RoseLight)
+                                .padding(horizontal = 7.dp, vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Alarm,
+                                contentDescription = null,
+                                tint = RosePrimary,
+                                modifier = Modifier.size(12.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = "Lembrete às ${item.reminderTime}",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = RosePrimary
+                            )
+                        }
+                    }
+                }
+
+                IconButton(
+                    onClick = {
+                        if (item.reminderTime.isNotEmpty()) {
+                            ReminderScheduler.cancelReminder(context, item.id)
+                            val idx = items.indexOf(item)
+                            if (idx >= 0) {
+                                items[idx] = item.copy(reminderTime = "")
+                                onListChanged()
+                            }
+                        } else {
+                            val now = LocalTime.now()
+                            TimePickerDialog(
+                                context,
+                                { _, selectedHour, selectedMinute ->
+                                    val timeStr = String.format("%02d:%02d", selectedHour, selectedMinute)
+                                    val idx = items.indexOf(item)
+                                    if (idx >= 0) {
+                                        items[idx] = item.copy(reminderTime = timeStr)
+                                        onListChanged()
+                                        ReminderScheduler.scheduleOneTimeTask(
+                                            context = context,
+                                            id = item.id,
+                                            title = item.text,
+                                            date = pageDate,
+                                            hour = selectedHour,
+                                            minute = selectedMinute
+                                        )
+                                    }
+                                },
+                                now.hour,
+                                now.minute,
+                                true
+                            ).show()
+                        }
+                    },
+                    modifier = Modifier.size(34.dp)
+                ) {
+                    Icon(
+                        imageVector = if (item.reminderTime.isNotEmpty()) Icons.Rounded.NotificationsActive else Icons.Rounded.NotificationsNone,
+                        contentDescription = "Definir lembrete",
+                        tint = if (item.reminderTime.isNotEmpty()) RosePrimary else TextMuted,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+
+                IconButton(
+                    onClick = {
+                        if (item.reminderTime.isNotEmpty()) {
+                            ReminderScheduler.cancelReminder(context, item.id)
+                        }
+                        items.remove(item)
+                        onListChanged()
+                    },
+                    modifier = Modifier.size(34.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.DeleteOutline,
+                        contentDescription = "Remover",
+                        tint = TextMuted,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
+// ==================== ABA LEMBRETES (MEDICAÇÕES & TAREFAS AGENDADAS) ====================
+fun LazyListScope.medicationRemindersItems(
+    context: Context,
+    pageDate: LocalDate,
+    medNameInput: String,
+    onMedNameChange: (String) -> Unit,
+    medDoseInput: String,
+    onMedDoseChange: (String) -> Unit,
+    medHour: Int,
+    medMinute: Int,
+    onTimePicked: (Int, Int) -> Unit,
+    onClearInputs: () -> Unit,
+    medications: MutableList<MedicationReminderItem>,
+    onMedicationsChanged: () -> Unit,
+    scheduledDailyTasks: List<CheckItem>,
+    onClearTaskReminder: (CheckItem) -> Unit
+) {
+    val pageIso = pageDate.toString()
+
+    item(key = "med_input_card") {
+        Card(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp),
+            shape = RoundedCornerShape(18.dp),
+            colors = CardDefaults.cardColors(containerColor = CardWhite),
+            border = BorderStroke(1.dp, SandBeige)
+        ) {
+            Column(modifier = Modifier.padding(14.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Rounded.Medication, contentDescription = null, tint = MedTeal, modifier = Modifier.size(19.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "Novo Lembrete de Medicação (Diário)",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = TextDark
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                OutlinedTextField(
+                    value = medNameInput,
+                    onValueChange = onMedNameChange,
+                    placeholder = { Text("Nome do medicamento ou suplemento...", fontSize = 13.sp) },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedContainerColor = BgCream,
+                        unfocusedContainerColor = BgCream,
+                        focusedBorderColor = MedTeal,
+                        unfocusedBorderColor = SandBeige
+                    )
+                )
+
+                Spacer(modifier = Modifier.height(8.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedTextField(
+                        value = medDoseInput,
+                        onValueChange = onMedDoseChange,
+                        placeholder = { Text("Dose / obs (ex: 1 comp)", fontSize = 12.sp) },
+                        modifier = Modifier.weight(1f),
+                        singleLine = true,
+                        shape = RoundedCornerShape(12.dp),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedContainerColor = BgCream,
+                            unfocusedContainerColor = BgCream,
+                            focusedBorderColor = MedTeal,
+                            unfocusedBorderColor = SandBeige
+                        )
+                    )
+
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(MedSoftBg)
+                            .border(1.dp, MedTeal, RoundedCornerShape(12.dp))
+                            .clickable {
+                                TimePickerDialog(
+                                    context,
+                                    { _, h, m -> onTimePicked(h, m) },
+                                    medHour,
+                                    medMinute,
+                                    true
+                                ).show()
+                            }
+                            .padding(horizontal = 12.dp, vertical = 14.dp)
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Rounded.Schedule, contentDescription = null, tint = MedTeal, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Text(
+                                text = String.format("%02d:%02d", medHour, medMinute),
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = MedTeal
+                            )
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                Button(
+                    onClick = {
+                        if (medNameInput.isNotBlank()) {
+                            val newMed = MedicationReminderItem(
+                                name = medNameInput.trim(),
+                                dosageOrNote = medDoseInput.trim(),
+                                hour = medHour,
+                                minute = medMinute,
+                                isActive = true
+                            )
+                            medications.add(0, newMed)
+                            medications.sortWith(compareBy({ it.hour }, { it.minute }))
+                            onMedicationsChanged()
+                            ReminderScheduler.scheduleDailyMedication(
+                                context = context,
+                                id = newMed.id,
+                                title = newMed.name,
+                                notes = newMed.dosageOrNote,
+                                hour = newMed.hour,
+                                minute = newMed.minute
+                            )
+                            onClearInputs()
+                        }
+                    },
+                    modifier = Modifier.align(Alignment.End),
+                    colors = ButtonDefaults.buttonColors(containerColor = MedTeal),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Icon(Icons.Rounded.NotificationAdd, contentDescription = null, modifier = Modifier.size(17.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Agendar medicação")
+                }
+            }
+        }
+    }
+
+    item(key = "med_list_header") {
+        Text(
+            text = "Medicações do Dia (${pageDate.format(DateTimeFormatter.ofPattern("dd/MM"))})",
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Bold,
+            color = TextDark,
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp)
+        )
+    }
+
+    if (medications.isEmpty()) {
+        item(key = "med_empty") {
+            Text(
+                text = "Nenhuma medicação cadastrada.",
+                fontSize = 13.sp,
+                color = TextMuted,
+                textAlign = TextAlign.Center,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 12.dp)
+            )
+        }
+    }
+
+    items(medications, key = { it.id }) { med ->
+        val isTakenOnPageDate = med.takenDates.contains(pageIso)
+        Card(
+            modifier = Modifier.padding(horizontal = 16.dp),
+            shape = RoundedCornerShape(16.dp),
+            colors = CardDefaults.cardColors(containerColor = CardWhite),
+            border = BorderStroke(1.dp, SandBeige)
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Checkbox(
+                    checked = isTakenOnPageDate,
+                    onCheckedChange = { checked ->
+                        if (checked) {
+                            if (!med.takenDates.contains(pageIso)) med.takenDates.add(pageIso)
+                        } else {
+                            med.takenDates.remove(pageIso)
+                        }
+                        onMedicationsChanged()
+                    },
+                    colors = CheckboxDefaults.colors(checkedColor = MedTeal)
+                )
+
+                Column(modifier = Modifier.weight(1f)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(MedSoftBg)
+                                .padding(horizontal = 7.dp, vertical = 2.dp)
+                        ) {
+                            Text(
+                                text = String.format("%02d:%02d", med.hour, med.minute),
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = MedTeal
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = med.name,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = if (isTakenOnPageDate) TextMuted else TextDark,
+                            textDecoration = if (isTakenOnPageDate) TextDecoration.LineThrough else TextDecoration.None
+                        )
+                    }
+                    if (med.dosageOrNote.isNotEmpty()) {
+                        Text(
+                            text = med.dosageOrNote,
+                            fontSize = 12.sp,
+                            color = TextMuted,
+                            modifier = Modifier.padding(top = 2.dp)
+                        )
+                    }
+                }
+
+                Switch(
+                    checked = med.isActive,
+                    onCheckedChange = { active ->
+                        val idx = medications.indexOf(med)
+                        if (idx >= 0) {
+                            medications[idx] = med.copy(isActive = active)
+                            onMedicationsChanged()
+                            if (active) {
+                                ReminderScheduler.scheduleDailyMedication(
+                                    context = context,
+                                    id = med.id,
+                                    title = med.name,
+                                    notes = med.dosageOrNote,
+                                    hour = med.hour,
+                                    minute = med.minute
+                                )
+                            } else {
+                                ReminderScheduler.cancelReminder(context, med.id)
+                            }
+                        }
+                    },
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = Color.White,
+                        checkedTrackColor = MedTeal
+                    )
+                )
+
+                IconButton(
+                    onClick = {
+                        ReminderScheduler.cancelReminder(context, med.id)
+                        medications.remove(med)
+                        onMedicationsChanged()
+                    },
+                    modifier = Modifier.size(30.dp)
+                ) {
+                    Icon(Icons.Rounded.Close, contentDescription = "Remover medicação", tint = TextMuted, modifier = Modifier.size(16.dp))
+                }
+            }
+        }
+    }
+
+    item(key = "task_reminders_header") {
+        Spacer(modifier = Modifier.height(6.dp))
+        Text(
+            text = "Tarefas com Lembrete em ${pageDate.format(DateTimeFormatter.ofPattern("dd/MM"))}",
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Bold,
+            color = TextDark,
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp)
+        )
+    }
+
+    if (scheduledDailyTasks.isEmpty()) {
+        item(key = "task_reminders_empty") {
+            Text(
+                text = "Toque no sininho 🔔 ao lado de qualquer tarefa na aba Tarefas para agendar um alerta.",
+                fontSize = 12.sp,
+                color = TextMuted,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
+            )
+        }
+    } else {
+        items(scheduledDailyTasks, key = { "rem_${it.id}" }) { task ->
+            Card(
+                modifier = Modifier.padding(horizontal = 16.dp),
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = CardWhite),
+                border = BorderStroke(1.dp, SandBeige)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(RoseLight)
+                                .padding(horizontal = 8.dp, vertical = 3.dp)
+                        ) {
+                            Text(
+                                text = task.reminderTime,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = RosePrimary
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Text(
+                            text = task.text,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = TextDark
+                        )
+                    }
+                    IconButton(
+                        onClick = { onClearTaskReminder(task) },
+                        modifier = Modifier.size(28.dp)
+                    ) {
+                        Icon(Icons.Rounded.NotificationsOff, contentDescription = "Cancelar lembrete", tint = TextMuted, modifier = Modifier.size(16.dp))
+                    }
+                }
+            }
         }
     }
 }
@@ -2887,7 +3522,6 @@ fun LazyListScope.undatedTasksBlockItem(
             border = BorderStroke(1.dp, RosePrimary.copy(alpha = 0.35f))
         ) {
             Column(modifier = Modifier.padding(14.dp)) {
-                // Cabeçalho clicável para recolher / expandir
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -2962,7 +3596,6 @@ fun LazyListScope.undatedTasksBlockItem(
                     HorizontalDivider(color = SandBeige)
                     Spacer(modifier = Modifier.height(10.dp))
 
-                    // Campo para adicionar nova tarefa sem data
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically
@@ -3040,7 +3673,6 @@ fun LazyListScope.undatedTasksBlockItem(
                                     modifier = Modifier.weight(1f)
                                 )
 
-                                // Botão de 1 toque para agendar na data atual
                                 Box(
                                     modifier = Modifier
                                         .clip(RoundedCornerShape(8.dp))
