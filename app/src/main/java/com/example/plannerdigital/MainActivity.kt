@@ -5,15 +5,19 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -33,6 +37,7 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 import java.time.DayOfWeek
@@ -41,6 +46,7 @@ import java.time.Month
 import java.time.YearMonth
 import java.time.format.DateTimeFormatter
 import java.time.format.TextStyle
+import java.time.temporal.ChronoUnit
 import java.time.temporal.TemporalAdjusters
 import java.util.Locale
 
@@ -366,9 +372,6 @@ fun PlannerMainScreen() {
     var viewMode by remember { mutableStateOf(PlannerViewMode.DIARIO) }
     var activeSection by remember { mutableStateOf(PlannerSection.TAREFAS) }
 
-    val dailyTasksKey = "daily_tasks_$selectedDate"
-    val dailyTasks = remember { mutableStateListOf<CheckItem>() }
-
     val workTasks = remember {
         mutableStateListOf<CheckItem>().apply {
             addAll(
@@ -489,21 +492,6 @@ fun PlannerMainScreen() {
     }
     var cycleLength by remember { mutableIntStateOf(storage.loadCycleLength()) }
 
-    LaunchedEffect(selectedDate) {
-        val currentKey = "daily_tasks_$selectedDate"
-        val defaultToday = if (selectedDate == LocalDate.now()) {
-            listOf(
-                CheckItem(text = "Revisar compromissos da semana", isDone = true),
-                CheckItem(text = "Beber 2L de água ao longo do dia", isDone = false)
-            )
-        } else {
-            emptyList()
-        }
-
-        dailyTasks.clear()
-        dailyTasks.addAll(storage.loadCheckList(currentKey, defaultToday))
-    }
-
     Scaffold(
         containerColor = BgCream,
         topBar = {
@@ -522,6 +510,7 @@ fun PlannerMainScreen() {
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
+                .imePadding()
         ) {
             when (viewMode) {
                 PlannerViewMode.ANUAL -> {
@@ -561,14 +550,13 @@ fun PlannerMainScreen() {
                 }
 
                 PlannerViewMode.DIARIO -> {
-                    DailyView(
+                    DailyViewWithPager(
                         selectedDate = selectedDate,
                         onDateChange = { selectedDate = it },
                         onGoToToday = { selectedDate = LocalDate.now() },
                         activeSection = activeSection,
                         onSectionChange = { activeSection = it },
-                        dailyTasks = dailyTasks,
-                        onSaveDailyTasks = { storage.saveCheckList(dailyTasksKey, dailyTasks) },
+                        storage = storage,
                         workTasks = workTasks,
                         onSaveWorkTasks = { storage.saveCheckList("work_tasks", workTasks) },
                         homeRoutines = homeRoutines,
@@ -1106,11 +1094,122 @@ fun LegendDot(color: Color, borderColor: Color = color, label: String) {
     }
 }
 
-// ==================== VISÃO DIÁRIA ====================
+// ==================== VISÃO DIÁRIA COM DESLIZE HORIZONTAL + ROLAGEM UNIFICADA ====================
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun DailyView(
+fun DailyViewWithPager(
     selectedDate: LocalDate,
     onDateChange: (LocalDate) -> Unit,
+    onGoToToday: () -> Unit,
+    activeSection: PlannerSection,
+    onSectionChange: (PlannerSection) -> Unit,
+    storage: PlannerStorage,
+    workTasks: MutableList<CheckItem>,
+    onSaveWorkTasks: () -> Unit,
+    homeRoutines: MutableList<CheckItem>,
+    onSaveHomeRoutines: () -> Unit,
+    shoppingList: MutableList<CheckItem>,
+    onSaveShoppingList: () -> Unit,
+    shoppingCategories: MutableList<String>,
+    onSaveShoppingCategories: () -> Unit,
+    habits: MutableList<HabitItem>,
+    onSaveHabits: () -> Unit,
+    moodEntries: MutableList<MoodEntry>,
+    onSaveMoods: () -> Unit,
+    notesList: MutableList<NoteItem>,
+    onSaveNotes: () -> Unit,
+    noteCategories: MutableList<String>,
+    onSaveNoteCategories: () -> Unit
+) {
+    val anchorDate = remember { LocalDate.now() }
+    val initialPage = 5000
+    val pagerState = rememberPagerState(
+        initialPage = initialPage + ChronoUnit.DAYS.between(anchorDate, selectedDate).toInt(),
+        pageCount = { 10000 }
+    )
+    val coroutineScope = rememberCoroutineScope()
+
+    // Sincroniza o pager quando a data muda externamente (ex.: botão "Hoje" ou clique no calendário mensal)
+    LaunchedEffect(selectedDate) {
+        val targetPage = initialPage + ChronoUnit.DAYS.between(anchorDate, selectedDate).toInt()
+        if (targetPage in 0 until 10000 && pagerState.currentPage != targetPage) {
+            pagerState.animateScrollToPage(targetPage)
+        }
+    }
+
+    // Sincroniza a data selecionada quando o usuário desliza a página lateralmente
+    LaunchedEffect(pagerState.currentPage) {
+        val pageDate = anchorDate.plusDays((pagerState.currentPage - initialPage).toLong())
+        if (pageDate != selectedDate) {
+            onDateChange(pageDate)
+        }
+    }
+
+    HorizontalPager(
+        state = pagerState,
+        modifier = Modifier.fillMaxSize(),
+        beyondViewportPageCount = 1
+    ) { page ->
+        val pageDate = anchorDate.plusDays((page - initialPage).toLong())
+        val dailyTasksKey = "daily_tasks_$pageDate"
+
+        val pageDailyTasks = remember(pageDate) {
+            mutableStateListOf<CheckItem>().apply {
+                val defaultToday = if (pageDate == LocalDate.now()) {
+                    listOf(
+                        CheckItem(text = "Revisar compromissos da semana", isDone = true),
+                        CheckItem(text = "Beber 2L de água ao longo do dia", isDone = false)
+                    )
+                } else {
+                    emptyList()
+                }
+                addAll(storage.loadCheckList(dailyTasksKey, defaultToday))
+            }
+        }
+
+        SingleDayUnifiedScrollPage(
+            pageDate = pageDate,
+            onPrevDay = {
+                coroutineScope.launch {
+                    pagerState.animateScrollToPage((page - 1).coerceAtLeast(0))
+                }
+            },
+            onNextDay = {
+                coroutineScope.launch {
+                    pagerState.animateScrollToPage((page + 1).coerceAtMost(9999))
+                }
+            },
+            onGoToToday = onGoToToday,
+            activeSection = activeSection,
+            onSectionChange = onSectionChange,
+            dailyTasks = pageDailyTasks,
+            onSaveDailyTasks = { storage.saveCheckList(dailyTasksKey, pageDailyTasks) },
+            workTasks = workTasks,
+            onSaveWorkTasks = onSaveWorkTasks,
+            homeRoutines = homeRoutines,
+            onSaveHomeRoutines = onSaveHomeRoutines,
+            shoppingList = shoppingList,
+            onSaveShoppingList = onSaveShoppingList,
+            shoppingCategories = shoppingCategories,
+            onSaveShoppingCategories = onSaveShoppingCategories,
+            habits = habits,
+            onSaveHabits = onSaveHabits,
+            moodEntries = moodEntries,
+            onSaveMoods = onSaveMoods,
+            notesList = notesList,
+            onSaveNotes = onSaveNotes,
+            noteCategories = noteCategories,
+            onSaveNoteCategories = onSaveNoteCategories
+        )
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+fun SingleDayUnifiedScrollPage(
+    pageDate: LocalDate,
+    onPrevDay: () -> Unit,
+    onNextDay: () -> Unit,
     onGoToToday: () -> Unit,
     activeSection: PlannerSection,
     onSectionChange: (PlannerSection) -> Unit,
@@ -1134,447 +1233,566 @@ fun DailyView(
     onSaveNoteCategories: () -> Unit
 ) {
     val localePt = Locale("pt", "BR")
-    val dayOfWeekName = selectedDate.dayOfWeek.getDisplayName(TextStyle.FULL, localePt)
+    val dayOfWeekName = pageDate.dayOfWeek.getDisplayName(TextStyle.FULL, localePt)
         .replaceFirstChar { it.uppercase() }
-    val formattedDate = selectedDate.format(DateTimeFormatter.ofPattern("dd 'de' MMMM", localePt))
-    val isToday = selectedDate == LocalDate.now()
+    val formattedDate = pageDate.format(DateTimeFormatter.ofPattern("dd 'de' MMMM", localePt))
+    val isToday = pageDate == LocalDate.now()
 
-    Column(modifier = Modifier.fillMaxSize()) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 10.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            IconButton(
-                onClick = { onDateChange(selectedDate.minusDays(1)) },
-                modifier = Modifier
-                    .size(36.dp)
-                    .clip(CircleShape)
-                    .background(CardWhite)
-            ) {
-                Icon(Icons.Rounded.ChevronLeft, contentDescription = "Dia anterior", tint = RosePrimary)
-            }
+    // Estados locais da seção ativa dentro da LazyColumn unificada
+    var simpleInputText by remember(activeSection, pageDate) { mutableStateOf("") }
 
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        text = dayOfWeekName,
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = TextDark
-                    )
-                    if (isToday) {
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(RoseLight)
-                                .padding(horizontal = 6.dp, vertical = 2.dp)
-                        ) {
-                            Text(
-                                text = "HOJE",
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = RosePrimary
-                            )
-                        }
-                    }
-                }
-                Text(
-                    text = formattedDate,
-                    fontSize = 13.sp,
-                    color = TextMuted
-                )
-                if (!isToday) {
-                    Text(
-                        text = "Voltar para hoje",
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = RosePrimary,
-                        modifier = Modifier
-                            .padding(top = 2.dp)
-                            .clickable { onGoToToday() }
-                    )
-                }
-            }
+    var shoppingInputText by remember { mutableStateOf("") }
+    var selectedShoppingCat by remember { mutableStateOf(shoppingCategories.firstOrNull() ?: "Geral") }
+    var filterShoppingCat by remember { mutableStateOf("Todas") }
+    var showNewShoppingCatDialog by remember { mutableStateOf(false) }
 
-            IconButton(
-                onClick = { onDateChange(selectedDate.plusDays(1)) },
-                modifier = Modifier
-                    .size(36.dp)
-                    .clip(CircleShape)
-                    .background(CardWhite)
-            ) {
-                Icon(Icons.Rounded.ChevronRight, contentDescription = "Próximo dia", tint = RosePrimary)
-            }
-        }
+    var newHabitName by remember { mutableStateOf("") }
+    var habitConsistencyMode by remember { mutableStateOf(HabitConsistencyMode.SEMANAL) }
 
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp, vertical = 4.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            PlannerSection.entries.forEach { section ->
-                val isSelected = activeSection == section
-                FilterChip(
-                    selected = isSelected,
-                    onClick = { onSectionChange(section) },
-                    label = {
-                        Text(
-                            text = section.title,
-                            fontSize = 13.sp,
-                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
-                        )
-                    },
-                    leadingIcon = {
-                        Icon(
-                            imageVector = section.icon,
-                            contentDescription = section.title,
-                            modifier = Modifier.size(18.dp),
-                            tint = if (isSelected) Color.White else section.color
-                        )
-                    },
-                    shape = RoundedCornerShape(14.dp),
-                    colors = FilterChipDefaults.filterChipColors(
-                        containerColor = CardWhite,
-                        labelColor = TextDark,
-                        selectedContainerColor = section.color,
-                        selectedLabelColor = Color.White
-                    ),
-                    border = FilterChipDefaults.filterChipBorder(
-                        enabled = true,
-                        selected = isSelected,
-                        borderColor = SandBeige
-                    )
-                )
-            }
-        }
+    val moods = listOf(
+        "🌸" to "Tranquila",
+        "✨" to "Inspirada",
+        "🥰" to "Grata",
+        "😴" to "Cansada",
+        "🌧️" to "Sensível",
+        "🌿" to "Equilibrada"
+    )
+    var selectedMood by remember { mutableStateOf(moods[0]) }
+    var reflectionText by remember { mutableStateOf("") }
+    var showAllMoodEntries by remember { mutableStateOf(false) }
 
-        Spacer(modifier = Modifier.height(8.dp))
+    var noteTitle by remember { mutableStateOf("") }
+    var noteContent by remember { mutableStateOf("") }
+    var selectedNoteCat by remember { mutableStateOf(noteCategories.firstOrNull() ?: "Geral") }
+    var filterNoteCat by remember { mutableStateOf("Todas") }
+    var showNewNoteCatDialog by remember { mutableStateOf(false) }
 
-        Box(modifier = Modifier.padding(horizontal = 16.dp)) {
-            SectionBanner(
-                title = activeSection.bannerTitle,
-                subtitle = activeSection.bannerSubtitle,
-                accentColor = activeSection.color
-            )
-        }
-
-        Spacer(modifier = Modifier.height(8.dp))
-
-        Box(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp)
-        ) {
-            when (activeSection) {
-                PlannerSection.TAREFAS -> ChecklistSection(
-                    placeholder = "Nova tarefa pessoal...",
-                    accentColor = RosePrimary,
-                    items = dailyTasks,
-                    onListChanged = onSaveDailyTasks
-                )
-
-                PlannerSection.TRABALHO -> ChecklistSection(
-                    placeholder = "Nova demanda de trabalho...",
-                    accentColor = Color(0xFF8A9AB8),
-                    items = workTasks,
-                    onListChanged = onSaveWorkTasks
-                )
-
-                PlannerSection.CASA -> ChecklistSection(
-                    placeholder = "Adicionar cuidado com a casa...",
-                    accentColor = Color(0xFFC99E76),
-                    items = homeRoutines,
-                    onListChanged = onSaveHomeRoutines
-                )
-
-                PlannerSection.COMPRAS -> CategorizedShoppingSection(
-                    accentColor = Color(0xFFD1889E),
-                    items = shoppingList,
-                    onListChanged = onSaveShoppingList,
-                    categories = shoppingCategories,
-                    onCategoriesChanged = onSaveShoppingCategories
-                )
-
-                PlannerSection.HABITOS -> HabitTrackerSection(
-                    selectedDate = selectedDate,
-                    habits = habits,
-                    onHabitsChanged = onSaveHabits
-                )
-
-                PlannerSection.SENTIMENTOS -> MoodDiarySection(
-                    selectedDate = selectedDate,
-                    entries = moodEntries,
-                    onMoodsChanged = onSaveMoods
-                )
-
-                PlannerSection.NOTAS -> NotesSection(
-                    notes = notesList,
-                    onNotesChanged = onSaveNotes,
-                    categories = noteCategories,
-                    onCategoriesChanged = onSaveNoteCategories
-                )
-            }
-        }
-    }
-}
-
-// ==================== CHECKLIST SIMPLES (TAREFAS, TRABALHO, CASA) ====================
-@Composable
-fun ChecklistSection(
-    placeholder: String,
-    accentColor: Color,
-    items: MutableList<CheckItem>,
-    onListChanged: () -> Unit
-) {
-    var newText by remember { mutableStateOf("") }
-
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-        contentPadding = PaddingValues(top = 4.dp, bottom = 28.dp)
-    ) {
-        item {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(bottom = 4.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                OutlinedTextField(
-                    value = newText,
-                    onValueChange = { newText = it },
-                    placeholder = { Text(placeholder, fontSize = 13.sp, color = TextMuted) },
-                    modifier = Modifier.weight(1f),
-                    singleLine = true,
-                    shape = RoundedCornerShape(16.dp),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedContainerColor = CardWhite,
-                        unfocusedContainerColor = CardWhite,
-                        focusedBorderColor = accentColor,
-                        unfocusedBorderColor = SandBeige
-                    )
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-                FilledIconButton(
-                    onClick = {
-                        if (newText.isNotBlank()) {
-                            items.add(0, CheckItem(text = newText.trim()))
-                            newText = ""
-                            onListChanged()
-                        }
-                    },
-                    modifier = Modifier.size(50.dp),
-                    shape = RoundedCornerShape(16.dp),
-                    colors = IconButtonDefaults.filledIconButtonColors(containerColor = accentColor)
-                ) {
-                    Icon(Icons.Rounded.Add, contentDescription = "Adicionar", tint = Color.White)
-                }
-            }
-        }
-
-        items(items, key = { it.id }) { item ->
-            Card(
-                shape = RoundedCornerShape(16.dp),
-                colors = CardDefaults.cardColors(containerColor = CardWhite),
-                border = BorderStroke(1.dp, SandBeige)
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Checkbox(
-                        checked = item.isDone,
-                        onCheckedChange = { checked ->
-                            val idx = items.indexOf(item)
-                            if (idx >= 0) {
-                                items[idx] = item.copy(isDone = checked)
-                                onListChanged()
-                            }
-                        },
-                        colors = CheckboxDefaults.colors(checkedColor = accentColor)
-                    )
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = item.text,
-                            fontSize = 14.sp,
-                            color = if (item.isDone) TextMuted else TextDark,
-                            textDecoration = if (item.isDone) TextDecoration.LineThrough else TextDecoration.None
-                        )
-                        if (item.tag.isNotEmpty()) {
-                            Text(
-                                text = item.tag,
-                                fontSize = 11.sp,
-                                color = accentColor,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                        }
-                    }
-
-                    IconButton(onClick = {
-                        items.remove(item)
-                        onListChanged()
-                    }) {
-                        Icon(
-                            imageVector = Icons.Rounded.DeleteOutline,
-                            contentDescription = "Remover",
-                            tint = TextMuted,
-                            modifier = Modifier.size(20.dp)
-                        )
-                    }
-                }
-            }
-        }
-    }
-}
-
-// ==================== LISTA DE COMPRAS COM CATEGORIAS PERSONALIZÁVEIS ====================
-@Composable
-fun CategorizedShoppingSection(
-    accentColor: Color,
-    items: MutableList<CheckItem>,
-    onListChanged: () -> Unit,
-    categories: MutableList<String>,
-    onCategoriesChanged: () -> Unit
-) {
-    var newText by remember { mutableStateOf("") }
-    var selectedCategoryForNew by remember {
-        mutableStateOf(categories.firstOrNull() ?: "Geral")
-    }
-    var filterCategory by remember { mutableStateOf("Todas") }
-    var showNewCategoryDialog by remember { mutableStateOf(false) }
-
-    if (showNewCategoryDialog) {
+    if (showNewShoppingCatDialog) {
         NewCategoryDialog(
             title = "Nova Categoria de Compras",
             placeholder = "Ex: Açougue, Bebidas, Padaria...",
-            accentColor = accentColor,
-            onDismiss = { showNewCategoryDialog = false },
+            accentColor = Color(0xFFD1889E),
+            onDismiss = { showNewShoppingCatDialog = false },
             onConfirm = { newCat ->
                 val formatted = newCat.trim().replaceFirstChar { it.uppercase() }
-                if (formatted.isNotEmpty() && categories.none { it.equals(formatted, ignoreCase = true) }) {
-                    categories.add(formatted)
-                    onCategoriesChanged()
+                if (formatted.isNotEmpty() && shoppingCategories.none { it.equals(formatted, ignoreCase = true) }) {
+                    shoppingCategories.add(formatted)
+                    onSaveShoppingCategories()
                 }
-                selectedCategoryForNew = formatted
-                showNewCategoryDialog = false
+                selectedShoppingCat = formatted
+                showNewShoppingCatDialog = false
             }
         )
     }
 
-    val filteredItems = remember(items.toList(), filterCategory) {
-        if (filterCategory == "Todas") items.toList()
-        else items.filter { it.tag.equals(filterCategory, ignoreCase = true) }
+    if (showNewNoteCatDialog) {
+        NewCategoryDialog(
+            title = "Nova Categoria de Notas",
+            placeholder = "Ex: Estudos, Viagem, Livros...",
+            accentColor = Color(0xFF9C8E86),
+            onDismiss = { showNewNoteCatDialog = false },
+            onConfirm = { newCat ->
+                val formatted = newCat.trim().replaceFirstChar { it.uppercase() }
+                if (formatted.isNotEmpty() && noteCategories.none { it.equals(formatted, ignoreCase = true) }) {
+                    noteCategories.add(formatted)
+                    onSaveNoteCategories()
+                }
+                selectedNoteCat = formatted
+                showNewNoteCatDialog = false
+            }
+        )
     }
 
+    // Única LazyColumn englobando toda a página para rolagem fluida e sem aperto
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-        contentPadding = PaddingValues(top = 4.dp, bottom = 28.dp)
+        contentPadding = PaddingValues(bottom = 36.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        item {
-            Card(
-                shape = RoundedCornerShape(18.dp),
-                colors = CardDefaults.cardColors(containerColor = CardWhite),
-                border = BorderStroke(1.dp, SandBeige)
+        // 1. Cabeçalho da data (rola suavemente para cima ao descer a lista)
+        item(key = "day_header") {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 16.dp, end = 16.dp, top = 10.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Column(modifier = Modifier.padding(12.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        OutlinedTextField(
-                            value = newText,
-                            onValueChange = { newText = it },
-                            placeholder = { Text("Adicionar item à lista...", fontSize = 13.sp, color = TextMuted) },
-                            modifier = Modifier.weight(1f),
-                            singleLine = true,
-                            shape = RoundedCornerShape(14.dp),
-                            colors = OutlinedTextFieldDefaults.colors(
-                                focusedContainerColor = BgCream,
-                                unfocusedContainerColor = BgCream,
-                                focusedBorderColor = accentColor,
-                                unfocusedBorderColor = SandBeige
-                            )
+                IconButton(
+                    onClick = onPrevDay,
+                    modifier = Modifier
+                        .size(36.dp)
+                        .clip(CircleShape)
+                        .background(CardWhite)
+                ) {
+                    Icon(Icons.Rounded.ChevronLeft, contentDescription = "Dia anterior", tint = RosePrimary)
+                }
+
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = dayOfWeekName,
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = TextDark
                         )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        FilledIconButton(
-                            onClick = {
-                                if (newText.isNotBlank()) {
-                                    items.add(
-                                        0,
-                                        CheckItem(
-                                            text = newText.trim(),
-                                            tag = selectedCategoryForNew
-                                        )
-                                    )
-                                    newText = ""
-                                    onListChanged()
-                                }
-                            },
-                            modifier = Modifier.size(50.dp),
-                            shape = RoundedCornerShape(14.dp),
-                            colors = IconButtonDefaults.filledIconButtonColors(containerColor = accentColor)
-                        ) {
-                            Icon(Icons.Rounded.Add, contentDescription = "Adicionar", tint = Color.White)
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.height(8.dp))
-
-                    Text(
-                        text = "Categoria do item:",
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = TextMuted
-                    )
-
-                    Spacer(modifier = Modifier.height(4.dp))
-
-                    CategorySelectorRow(
-                        categories = categories,
-                        selectedCategory = selectedCategoryForNew,
-                        accentColor = accentColor,
-                        onSelectCategory = { selectedCategoryForNew = it },
-                        onOpenNewCategoryDialog = { showNewCategoryDialog = true },
-                        onDeleteCategory = { catToRemove ->
-                            if (categories.size > 1) {
-                                categories.remove(catToRemove)
-                                onCategoriesChanged()
-                                if (selectedCategoryForNew == catToRemove) {
-                                    selectedCategoryForNew = categories.first()
-                                }
-                                if (filterCategory == catToRemove) {
-                                    filterCategory = "Todas"
-                                }
+                        if (isToday) {
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(RoseLight)
+                                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                            ) {
+                                Text(
+                                    text = "HOJE",
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = RosePrimary
+                                )
                             }
                         }
+                    }
+                    Text(
+                        text = formattedDate,
+                        fontSize = 13.sp,
+                        color = TextMuted
                     )
+                    if (!isToday) {
+                        Text(
+                            text = "Voltar para hoje",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = RosePrimary,
+                            modifier = Modifier
+                                .padding(top = 2.dp)
+                                .clickable { onGoToToday() }
+                        )
+                    }
+                }
+
+                IconButton(
+                    onClick = onNextDay,
+                    modifier = Modifier
+                        .size(36.dp)
+                        .clip(CircleShape)
+                        .background(CardWhite)
+                ) {
+                    Icon(Icons.Rounded.ChevronRight, contentDescription = "Próximo dia", tint = RosePrimary)
                 }
             }
         }
 
-        item {
+        // 2. Barra de seções presa no topo ao rolar (stickyHeader)
+        stickyHeader(key = "sections_sticky_bar") {
+            Surface(
+                color = BgCream,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 16.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    PlannerSection.entries.forEach { section ->
+                        val isSelected = activeSection == section
+                        FilterChip(
+                            selected = isSelected,
+                            onClick = { onSectionChange(section) },
+                            label = {
+                                Text(
+                                    text = section.title,
+                                    fontSize = 13.sp,
+                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
+                                )
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = section.icon,
+                                    contentDescription = section.title,
+                                    modifier = Modifier.size(18.dp),
+                                    tint = if (isSelected) Color.White else section.color
+                                )
+                            },
+                            shape = RoundedCornerShape(14.dp),
+                            colors = FilterChipDefaults.filterChipColors(
+                                containerColor = CardWhite,
+                                labelColor = TextDark,
+                                selectedContainerColor = section.color,
+                                selectedLabelColor = Color.White
+                            ),
+                            border = FilterChipDefaults.filterChipBorder(
+                                enabled = true,
+                                selected = isSelected,
+                                borderColor = SandBeige
+                            )
+                        )
+                    }
+                }
+            }
+        }
+
+        // 3. Banner da seção ativa
+        item(key = "section_banner") {
+            Box(modifier = Modifier.padding(horizontal = 16.dp)) {
+                SectionBanner(
+                    title = activeSection.bannerTitle,
+                    subtitle = activeSection.bannerSubtitle,
+                    accentColor = activeSection.color
+                )
+            }
+        }
+
+        // 4. Conteúdo dinâmico da seção integrada diretamente à LazyColumn
+        when (activeSection) {
+            PlannerSection.TAREFAS -> simpleChecklistItems(
+                placeholder = "Nova tarefa pessoal...",
+                accentColor = RosePrimary,
+                inputText = simpleInputText,
+                onInputChange = { simpleInputText = it },
+                items = dailyTasks,
+                onListChanged = onSaveDailyTasks,
+                onClearInput = { simpleInputText = "" }
+            )
+
+            PlannerSection.TRABALHO -> simpleChecklistItems(
+                placeholder = "Nova demanda de trabalho...",
+                accentColor = Color(0xFF8A9AB8),
+                inputText = simpleInputText,
+                onInputChange = { simpleInputText = it },
+                items = workTasks,
+                onListChanged = onSaveWorkTasks,
+                onClearInput = { simpleInputText = "" }
+            )
+
+            PlannerSection.CASA -> simpleChecklistItems(
+                placeholder = "Adicionar cuidado com a casa...",
+                accentColor = Color(0xFFC99E76),
+                inputText = simpleInputText,
+                onInputChange = { simpleInputText = it },
+                items = homeRoutines,
+                onListChanged = onSaveHomeRoutines,
+                onClearInput = { simpleInputText = "" }
+            )
+
+            PlannerSection.COMPRAS -> shoppingItems(
+                accentColor = Color(0xFFD1889E),
+                inputText = shoppingInputText,
+                onInputChange = { shoppingInputText = it },
+                onClearInput = { shoppingInputText = "" },
+                selectedCategory = selectedShoppingCat,
+                onSelectCategory = { selectedShoppingCat = it },
+                filterCategory = filterShoppingCat,
+                onSelectFilter = { filterShoppingCat = it },
+                categories = shoppingCategories,
+                onOpenNewCategoryDialog = { showNewShoppingCatDialog = true },
+                onDeleteCategory = { catToRemove ->
+                    if (shoppingCategories.size > 1) {
+                        shoppingCategories.remove(catToRemove)
+                        onSaveShoppingCategories()
+                        if (selectedShoppingCat == catToRemove) {
+                            selectedShoppingCat = shoppingCategories.first()
+                        }
+                        if (filterShoppingCat == catToRemove) {
+                            filterShoppingCat = "Todas"
+                        }
+                    }
+                },
+                items = shoppingList,
+                onListChanged = onSaveShoppingList
+            )
+
+            PlannerSection.HABITOS -> habitTrackerItems(
+                selectedDate = pageDate,
+                newHabitName = newHabitName,
+                onNewHabitNameChange = { newHabitName = it },
+                onClearHabitInput = { newHabitName = "" },
+                consistencyMode = habitConsistencyMode,
+                onConsistencyModeChange = { habitConsistencyMode = it },
+                habits = habits,
+                onHabitsChanged = onSaveHabits
+            )
+
+            PlannerSection.SENTIMENTOS -> moodDiaryItems(
+                selectedDate = pageDate,
+                moods = moods,
+                selectedMood = selectedMood,
+                onSelectMood = { selectedMood = it },
+                reflectionText = reflectionText,
+                onReflectionChange = { reflectionText = it },
+                onClearReflection = { reflectionText = "" },
+                showAllEntries = showAllMoodEntries,
+                onToggleShowAll = { showAllMoodEntries = it },
+                entries = moodEntries,
+                onMoodsChanged = onSaveMoods
+            )
+
+            PlannerSection.NOTAS -> notesItems(
+                noteTitle = noteTitle,
+                onNoteTitleChange = { noteTitle = it },
+                noteContent = noteContent,
+                onNoteContentChange = { noteContent = it },
+                onClearNoteInputs = {
+                    noteTitle = ""
+                    noteContent = ""
+                },
+                selectedCategory = selectedNoteCat,
+                onSelectCategory = { selectedNoteCat = it },
+                filterCategory = filterNoteCat,
+                onSelectFilter = { filterNoteCat = it },
+                categories = noteCategories,
+                onOpenNewCategoryDialog = { showNewNoteCatDialog = true },
+                onDeleteCategory = { catToRemove ->
+                    if (noteCategories.size > 1) {
+                        noteCategories.remove(catToRemove)
+                        onSaveNoteCategories()
+                        if (selectedNoteCat == catToRemove) {
+                            selectedNoteCat = noteCategories.first()
+                        }
+                        if (filterNoteCat == catToRemove) {
+                            filterNoteCat = "Todas"
+                        }
+                    }
+                },
+                notes = notesList,
+                onNotesChanged = onSaveNotes
+            )
+        }
+    }
+}
+
+// ==================== EXTENSÕES DE ITENS PARA A LAZYCOLUMN UNIFICADA ====================
+fun LazyListScope.simpleChecklistItems(
+    placeholder: String,
+    accentColor: Color,
+    inputText: String,
+    onInputChange: (String) -> Unit,
+    items: MutableList<CheckItem>,
+    onListChanged: () -> Unit,
+    onClearInput: () -> Unit
+) {
+    item(key = "simple_input") {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            OutlinedTextField(
+                value = inputText,
+                onValueChange = onInputChange,
+                placeholder = { Text(placeholder, fontSize = 13.sp, color = TextMuted) },
+                modifier = Modifier.weight(1f),
+                singleLine = true,
+                shape = RoundedCornerShape(16.dp),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedContainerColor = CardWhite,
+                    unfocusedContainerColor = CardWhite,
+                    focusedBorderColor = accentColor,
+                    unfocusedBorderColor = SandBeige
+                )
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            FilledIconButton(
+                onClick = {
+                    if (inputText.isNotBlank()) {
+                        items.add(0, CheckItem(text = inputText.trim()))
+                        onClearInput()
+                        onListChanged()
+                    }
+                },
+                modifier = Modifier.size(50.dp),
+                shape = RoundedCornerShape(16.dp),
+                colors = IconButtonDefaults.filledIconButtonColors(containerColor = accentColor)
+            ) {
+                Icon(Icons.Rounded.Add, contentDescription = "Adicionar", tint = Color.White)
+            }
+        }
+    }
+
+    items(items, key = { it.id }) { item ->
+        Card(
+            modifier = Modifier.padding(horizontal = 16.dp),
+            shape = RoundedCornerShape(16.dp),
+            colors = CardDefaults.cardColors(containerColor = CardWhite),
+            border = BorderStroke(1.dp, SandBeige)
+        ) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
+                Checkbox(
+                    checked = item.isDone,
+                    onCheckedChange = { checked ->
+                        val idx = items.indexOf(item)
+                        if (idx >= 0) {
+                            items[idx] = item.copy(isDone = checked)
+                            onListChanged()
+                        }
+                    },
+                    colors = CheckboxDefaults.colors(checkedColor = accentColor)
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = item.text,
+                        fontSize = 14.sp,
+                        color = if (item.isDone) TextMuted else TextDark,
+                        textDecoration = if (item.isDone) TextDecoration.LineThrough else TextDecoration.None
+                    )
+                    if (item.tag.isNotEmpty()) {
+                        Text(
+                            text = item.tag,
+                            fontSize = 11.sp,
+                            color = accentColor,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+
+                IconButton(onClick = {
+                    items.remove(item)
+                    onListChanged()
+                }) {
+                    Icon(
+                        imageVector = Icons.Rounded.DeleteOutline,
+                        contentDescription = "Remover",
+                        tint = TextMuted,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
+fun LazyListScope.shoppingItems(
+    accentColor: Color,
+    inputText: String,
+    onInputChange: (String) -> Unit,
+    onClearInput: () -> Unit,
+    selectedCategory: String,
+    onSelectCategory: (String) -> Unit,
+    filterCategory: String,
+    onSelectFilter: (String) -> Unit,
+    categories: List<String>,
+    onOpenNewCategoryDialog: () -> Unit,
+    onDeleteCategory: (String) -> Unit,
+    items: MutableList<CheckItem>,
+    onListChanged: () -> Unit
+) {
+    val filteredItems = if (filterCategory == "Todas") items.toList()
+    else items.filter { it.tag.equals(filterCategory, ignoreCase = true) }
+
+    item(key = "shopping_input_card") {
+        Card(
+            modifier = Modifier.padding(horizontal = 16.dp),
+            shape = RoundedCornerShape(18.dp),
+            colors = CardDefaults.cardColors(containerColor = CardWhite),
+            border = BorderStroke(1.dp, SandBeige)
+        ) {
+            Column(modifier = Modifier.padding(12.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedTextField(
+                        value = inputText,
+                        onValueChange = onInputChange,
+                        placeholder = { Text("Adicionar item à lista...", fontSize = 13.sp, color = TextMuted) },
+                        modifier = Modifier.weight(1f),
+                        singleLine = true,
+                        shape = RoundedCornerShape(14.dp),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedContainerColor = BgCream,
+                            unfocusedContainerColor = BgCream,
+                            focusedBorderColor = accentColor,
+                            unfocusedBorderColor = SandBeige
+                        )
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    FilledIconButton(
+                        onClick = {
+                            if (inputText.isNotBlank()) {
+                                items.add(
+                                    0,
+                                    CheckItem(
+                                        text = inputText.trim(),
+                                        tag = selectedCategory
+                                    )
+                                )
+                                onClearInput()
+                                onListChanged()
+                            }
+                        },
+                        modifier = Modifier.size(50.dp),
+                        shape = RoundedCornerShape(14.dp),
+                        colors = IconButtonDefaults.filledIconButtonColors(containerColor = accentColor)
+                    ) {
+                        Icon(Icons.Rounded.Add, contentDescription = "Adicionar", tint = Color.White)
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(8.dp))
+
+                Text(
+                    text = "Categoria do item:",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = TextMuted
+                )
+
+                Spacer(modifier = Modifier.height(4.dp))
+
+                CategorySelectorRow(
+                    categories = categories,
+                    selectedCategory = selectedCategory,
+                    accentColor = accentColor,
+                    onSelectCategory = onSelectCategory,
+                    onOpenNewCategoryDialog = onOpenNewCategoryDialog,
+                    onDeleteCategory = onDeleteCategory
+                )
+            }
+        }
+    }
+
+    item(key = "shopping_filters") {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            FilterChip(
+                selected = filterCategory == "Todas",
+                onClick = { onSelectFilter("Todas") },
+                label = {
+                    Text(
+                        text = "Todas (${items.size})",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                },
+                shape = RoundedCornerShape(12.dp),
+                colors = FilterChipDefaults.filterChipColors(
+                    containerColor = CardWhite,
+                    selectedContainerColor = accentColor,
+                    selectedLabelColor = Color.White
+                )
+            )
+
+            categories.forEach { cat ->
+                val count = items.count { it.tag.equals(cat, ignoreCase = true) }
                 FilterChip(
-                    selected = filterCategory == "Todas",
-                    onClick = { filterCategory = "Todas" },
+                    selected = filterCategory == cat,
+                    onClick = { onSelectFilter(cat) },
                     label = {
                         Text(
-                            text = "Todas (${items.size})",
+                            text = "$cat ($count)",
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold
                         )
@@ -1586,135 +1804,109 @@ fun CategorizedShoppingSection(
                         selectedLabelColor = Color.White
                     )
                 )
-
-                categories.forEach { cat ->
-                    val count = items.count { it.tag.equals(cat, ignoreCase = true) }
-                    FilterChip(
-                        selected = filterCategory == cat,
-                        onClick = { filterCategory = cat },
-                        label = {
-                            Text(
-                                text = "$cat ($count)",
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                        },
-                        shape = RoundedCornerShape(12.dp),
-                        colors = FilterChipDefaults.filterChipColors(
-                            containerColor = CardWhite,
-                            selectedContainerColor = accentColor,
-                            selectedLabelColor = Color.White
-                        )
-                    )
-                }
             }
         }
+    }
 
-        if (filteredItems.isEmpty()) {
-            item {
-                Text(
-                    text = "Nenhum item nesta categoria.",
-                    fontSize = 13.sp,
-                    color = TextMuted,
-                    textAlign = TextAlign.Center,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = 18.dp)
-                )
-            }
+    if (filteredItems.isEmpty()) {
+        item(key = "shopping_empty") {
+            Text(
+                text = "Nenhum item nesta categoria.",
+                fontSize = 13.sp,
+                color = TextMuted,
+                textAlign = TextAlign.Center,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 18.dp)
+            )
         }
+    }
 
-        items(filteredItems, key = { it.id }) { item ->
-            Card(
-                shape = RoundedCornerShape(16.dp),
-                colors = CardDefaults.cardColors(containerColor = CardWhite),
-                border = BorderStroke(1.dp, SandBeige)
+    items(filteredItems, key = { it.id }) { item ->
+        Card(
+            modifier = Modifier.padding(horizontal = 16.dp),
+            shape = RoundedCornerShape(16.dp),
+            colors = CardDefaults.cardColors(containerColor = CardWhite),
+            border = BorderStroke(1.dp, SandBeige)
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Checkbox(
-                        checked = item.isDone,
-                        onCheckedChange = { checked ->
-                            val idx = items.indexOf(item)
-                            if (idx >= 0) {
-                                items[idx] = item.copy(isDone = checked)
-                                onListChanged()
-                            }
-                        },
-                        colors = CheckboxDefaults.colors(checkedColor = accentColor)
+                Checkbox(
+                    checked = item.isDone,
+                    onCheckedChange = { checked ->
+                        val idx = items.indexOf(item)
+                        if (idx >= 0) {
+                            items[idx] = item.copy(isDone = checked)
+                            onListChanged()
+                        }
+                    },
+                    colors = CheckboxDefaults.colors(checkedColor = accentColor)
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = item.text,
+                        fontSize = 14.sp,
+                        color = if (item.isDone) TextMuted else TextDark,
+                        textDecoration = if (item.isDone) TextDecoration.LineThrough else TextDecoration.None
                     )
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = item.text,
-                            fontSize = 14.sp,
-                            color = if (item.isDone) TextMuted else TextDark,
-                            textDecoration = if (item.isDone) TextDecoration.LineThrough else TextDecoration.None
-                        )
-                        if (item.tag.isNotEmpty()) {
-                            Spacer(modifier = Modifier.height(3.dp))
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(accentColor.copy(alpha = 0.14f))
-                                    .padding(horizontal = 8.dp, vertical = 2.dp)
-                            ) {
-                                Text(
-                                    text = item.tag,
-                                    fontSize = 11.sp,
-                                    color = accentColor,
-                                    fontWeight = FontWeight.Bold
-                                )
-                            }
+                    if (item.tag.isNotEmpty()) {
+                        Spacer(modifier = Modifier.height(3.dp))
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(accentColor.copy(alpha = 0.14f))
+                                .padding(horizontal = 8.dp, vertical = 2.dp)
+                        ) {
+                            Text(
+                                text = item.tag,
+                                fontSize = 11.sp,
+                                color = accentColor,
+                                fontWeight = FontWeight.Bold
+                            )
                         }
                     }
+                }
 
-                    IconButton(onClick = {
-                        items.remove(item)
-                        onListChanged()
-                    }) {
-                        Icon(
-                            imageVector = Icons.Rounded.DeleteOutline,
-                            contentDescription = "Remover",
-                            tint = TextMuted,
-                            modifier = Modifier.size(20.dp)
-                        )
-                    }
+                IconButton(onClick = {
+                    items.remove(item)
+                    onListChanged()
+                }) {
+                    Icon(
+                        imageVector = Icons.Rounded.DeleteOutline,
+                        contentDescription = "Remover",
+                        tint = TextMuted,
+                        modifier = Modifier.size(20.dp)
+                    )
                 }
             }
         }
     }
 }
 
-// ==================== HABIT TRACKER (CONSTÂNCIA SEMANAL E MENSAL) ====================
 enum class HabitConsistencyMode(val label: String) {
     SEMANAL("Semanal"),
     MENSAL("Mensal")
 }
 
-@Composable
-fun HabitTrackerSection(
+fun LazyListScope.habitTrackerItems(
     selectedDate: LocalDate,
+    newHabitName: String,
+    onNewHabitNameChange: (String) -> Unit,
+    onClearHabitInput: () -> Unit,
+    consistencyMode: HabitConsistencyMode,
+    onConsistencyModeChange: (HabitConsistencyMode) -> Unit,
     habits: MutableList<HabitItem>,
     onHabitsChanged: () -> Unit
 ) {
-    var newHabitName by remember { mutableStateOf("") }
-    var consistencyMode by remember { mutableStateOf(HabitConsistencyMode.SEMANAL) }
-
-    // Semana da data selecionada (Domingo a Sábado)
-    val weekStart = remember(selectedDate) {
-        selectedDate.with(TemporalAdjusters.previousOrSame(DayOfWeek.SUNDAY))
-    }
-    val weekDates = remember(weekStart) {
-        (0L..6L).map { weekStart.plusDays(it) }
-    }
+    val weekStart = selectedDate.with(TemporalAdjusters.previousOrSame(DayOfWeek.SUNDAY))
+    val weekDates = (0L..6L).map { weekStart.plusDays(it) }
     val weekDayShortLabels = listOf("Dom", "Seg", "Ter", "Qua", "Qui", "Sex", "Sáb")
 
-    // Mês da data selecionada
-    val yearMonth = remember(selectedDate) { YearMonth.from(selectedDate) }
+    val yearMonth = YearMonth.from(selectedDate)
     val daysInMonth = yearMonth.lengthOfMonth()
     val firstDayOffset = yearMonth.atDay(1).dayOfWeek.value % 7
 
@@ -1722,355 +1914,360 @@ fun HabitTrackerSection(
     val monthTitle = yearMonth.month.getDisplayName(TextStyle.FULL, localePt)
         .replaceFirstChar { it.uppercase() }
 
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
-        contentPadding = PaddingValues(top = 4.dp, bottom = 28.dp)
-    ) {
-        // 1. Campo para adicionar novo hábito
-        item {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                OutlinedTextField(
-                    value = newHabitName,
-                    onValueChange = { newHabitName = it },
-                    placeholder = { Text("Novo hábito (ex: Meditar 10 min)...", fontSize = 13.sp) },
-                    modifier = Modifier.weight(1f),
-                    singleLine = true,
-                    shape = RoundedCornerShape(16.dp),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedContainerColor = CardWhite,
-                        unfocusedContainerColor = CardWhite,
-                        focusedBorderColor = SageAccent,
-                        unfocusedBorderColor = SandBeige
-                    )
+    item(key = "habit_input") {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            OutlinedTextField(
+                value = newHabitName,
+                onValueChange = onNewHabitNameChange,
+                placeholder = { Text("Novo hábito (ex: Meditar 10 min)...", fontSize = 13.sp) },
+                modifier = Modifier.weight(1f),
+                singleLine = true,
+                shape = RoundedCornerShape(16.dp),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedContainerColor = CardWhite,
+                    unfocusedContainerColor = CardWhite,
+                    focusedBorderColor = SageAccent,
+                    unfocusedBorderColor = SandBeige
                 )
-                Spacer(modifier = Modifier.width(8.dp))
-                FilledIconButton(
-                    onClick = {
-                        if (newHabitName.isNotBlank()) {
-                            habits.add(HabitItem(name = newHabitName.trim()))
-                            newHabitName = ""
-                            onHabitsChanged()
-                        }
-                    },
-                    modifier = Modifier.size(50.dp),
-                    shape = RoundedCornerShape(16.dp),
-                    colors = IconButtonDefaults.filledIconButtonColors(containerColor = SageAccent)
-                ) {
-                    Icon(Icons.Rounded.Add, contentDescription = "Adicionar hábito", tint = Color.White)
-                }
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            FilledIconButton(
+                onClick = {
+                    if (newHabitName.isNotBlank()) {
+                        habits.add(HabitItem(name = newHabitName.trim()))
+                        onClearHabitInput()
+                        onHabitsChanged()
+                    }
+                },
+                modifier = Modifier.size(50.dp),
+                shape = RoundedCornerShape(16.dp),
+                colors = IconButtonDefaults.filledIconButtonColors(containerColor = SageAccent)
+            ) {
+                Icon(Icons.Rounded.Add, contentDescription = "Adicionar hábito", tint = Color.White)
             }
         }
+    }
 
-        // 2. Seletor de visualização da constância: Semanal vs Mensal
-        item {
-            Card(
-                shape = RoundedCornerShape(16.dp),
-                colors = CardDefaults.cardColors(containerColor = CardWhite),
-                border = BorderStroke(1.dp, SandBeige)
-            ) {
-                Column(modifier = Modifier.padding(12.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = if (consistencyMode == HabitConsistencyMode.SEMANAL) {
-                                "Semana de ${weekDates.first().format(DateTimeFormatter.ofPattern("dd/MM"))} a ${weekDates.last().format(DateTimeFormatter.ofPattern("dd/MM"))}"
-                            } else {
-                                "Constância em $monthTitle ${yearMonth.year}"
-                            },
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = TextDark
-                        )
+    item(key = "habit_mode_selector") {
+        Card(
+            modifier = Modifier.padding(horizontal = 16.dp),
+            shape = RoundedCornerShape(18.dp),
+            colors = CardDefaults.cardColors(containerColor = CardWhite),
+            border = BorderStroke(1.dp, SandBeige)
+        ) {
+            Column(modifier = Modifier.padding(14.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        imageVector = Icons.Rounded.Insights,
+                        contentDescription = null,
+                        tint = SageAccent,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = if (consistencyMode == HabitConsistencyMode.SEMANAL) {
+                            "Semana de ${weekDates.first().format(DateTimeFormatter.ofPattern("dd/MM"))} a ${weekDates.last().format(DateTimeFormatter.ofPattern("dd/MM"))}"
+                        } else {
+                            "Constância em $monthTitle de ${yearMonth.year}"
+                        },
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = TextDark
+                    )
+                }
 
-                        Row(
+                Spacer(modifier = Modifier.height(10.dp))
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(SageLight)
+                        .padding(4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    HabitConsistencyMode.entries.forEach { mode ->
+                        val isSelected = consistencyMode == mode
+                        Box(
                             modifier = Modifier
+                                .weight(1f)
                                 .clip(RoundedCornerShape(10.dp))
-                                .background(SageLight)
-                                .padding(3.dp)
+                                .background(if (isSelected) SageAccent else Color.Transparent)
+                                .clickable { onConsistencyModeChange(mode) }
+                                .padding(vertical = 10.dp),
+                            contentAlignment = Alignment.Center
                         ) {
-                            HabitConsistencyMode.entries.forEach { mode ->
-                                val isSelected = consistencyMode == mode
-                                Box(
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .background(if (isSelected) SageAccent else Color.Transparent)
-                                        .clickable { consistencyMode = mode }
-                                        .padding(horizontal = 10.dp, vertical = 5.dp)
-                                ) {
-                                    Text(
-                                        text = mode.label,
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = if (isSelected) Color.White else TextDark
-                                    )
-                                }
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(
+                                    imageVector = if (mode == HabitConsistencyMode.SEMANAL) {
+                                        Icons.Rounded.ViewWeek
+                                    } else {
+                                        Icons.Rounded.CalendarMonth
+                                    },
+                                    contentDescription = mode.label,
+                                    tint = if (isSelected) Color.White else TextDark,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = mode.label,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (isSelected) Color.White else TextDark
+                                )
                             }
                         }
                     }
                 }
             }
         }
+    }
 
-        // 3. Cartões individuais de cada hábito
-        items(habits, key = { it.id }) { habit ->
-            val completedSet = remember(habit.completedDates.toList()) {
-                habit.completedDates.toSet()
-            }
+    items(habits, key = { it.id }) { habit ->
+        val completedSet = habit.completedDates.toSet()
 
-            // Métricas semanais
-            val weeklyDoneCount = weekDates.count { completedSet.contains(it.toString()) }
-            val weeklyRatio = weeklyDoneCount / 7f
-            val weeklyPercent = (weeklyRatio * 100).toInt()
+        val weeklyDoneCount = weekDates.count { completedSet.contains(it.toString()) }
+        val weeklyRatio = weeklyDoneCount / 7f
+        val weeklyPercent = (weeklyRatio * 100).toInt()
 
-            // Métricas mensais
-            val monthPrefix = yearMonth.toString() // ex: "2026-12"
-            val monthlyDoneCount = completedSet.count { it.startsWith(monthPrefix) }
-            val monthlyRatio = monthlyDoneCount.toFloat() / daysInMonth.toFloat()
-            val monthlyPercent = (monthlyRatio * 100).toInt()
+        val monthPrefix = yearMonth.toString()
+        val monthlyDoneCount = completedSet.count { it.startsWith(monthPrefix) }
+        val monthlyRatio = monthlyDoneCount.toFloat() / daysInMonth.toFloat()
+        val monthlyPercent = (monthlyRatio * 100).toInt()
 
-            // Cálculo de sequência atual (dias seguidos até hoje ou ontem)
-            val currentStreak = remember(completedSet) {
-                var streak = 0
-                var cursor = LocalDate.now()
-                if (!completedSet.contains(cursor.toString())) {
-                    cursor = cursor.minusDays(1)
+        var streak = 0
+        var cursor = LocalDate.now()
+        if (!completedSet.contains(cursor.toString())) {
+            cursor = cursor.minusDays(1)
+        }
+        while (completedSet.contains(cursor.toString())) {
+            streak++
+            cursor = cursor.minusDays(1)
+        }
+
+        Card(
+            modifier = Modifier.padding(horizontal = 16.dp),
+            shape = RoundedCornerShape(18.dp),
+            colors = CardDefaults.cardColors(containerColor = CardWhite),
+            border = BorderStroke(1.dp, SandBeige)
+        ) {
+            Column(modifier = Modifier.padding(14.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = habit.name,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = TextDark
+                        )
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = if (consistencyMode == HabitConsistencyMode.SEMANAL) {
+                                    "$weeklyDoneCount/7 dias ($weeklyPercent%)"
+                                } else {
+                                    "$monthlyDoneCount/$daysInMonth dias ($monthlyPercent%)"
+                                },
+                                fontSize = 12.sp,
+                                color = SageAccent,
+                                fontWeight = FontWeight.Bold
+                            )
+                            if (streak > 0) {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(RoseLight)
+                                        .padding(horizontal = 6.dp, vertical = 1.dp)
+                                ) {
+                                    Text(
+                                        text = "🔥 ${streak}d seguidos",
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = RosePrimary
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    IconButton(
+                        onClick = {
+                            habits.remove(habit)
+                            onHabitsChanged()
+                        },
+                        modifier = Modifier.size(28.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.DeleteOutline,
+                            contentDescription = "Remover hábito",
+                            tint = TextMuted,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
                 }
-                while (completedSet.contains(cursor.toString())) {
-                    streak++
-                    cursor = cursor.minusDays(1)
-                }
-                streak
-            }
 
-            Card(
-                shape = RoundedCornerShape(18.dp),
-                colors = CardDefaults.cardColors(containerColor = CardWhite),
-                border = BorderStroke(1.dp, SandBeige)
-            ) {
-                Column(modifier = Modifier.padding(14.dp)) {
-                    // Cabeçalho do hábito
+                Spacer(modifier = Modifier.height(8.dp))
+
+                LinearProgressIndicator(
+                    progress = {
+                        if (consistencyMode == HabitConsistencyMode.SEMANAL) weeklyRatio else monthlyRatio
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(6.dp)
+                        .clip(CircleShape),
+                    color = SageAccent,
+                    trackColor = SageLight
+                )
+
+                Spacer(modifier = Modifier.height(12.dp))
+
+                if (consistencyMode == HabitConsistencyMode.SEMANAL) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
+                        horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = habit.name,
-                                fontSize = 15.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = TextDark
-                            )
-                            Spacer(modifier = Modifier.height(2.dp))
-                            Row(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalAlignment = Alignment.CenterVertically
+                        weekDates.forEachIndexed { idx, date ->
+                            val iso = date.toString()
+                            val isDone = completedSet.contains(iso)
+                            val isSelectedDay = date == selectedDate
+                            val isToday = date == LocalDate.now()
+
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .clickable {
+                                        if (isDone) habit.completedDates.remove(iso)
+                                        else habit.completedDates.add(iso)
+                                        onHabitsChanged()
+                                    }
+                                    .padding(2.dp)
                             ) {
                                 Text(
-                                    text = if (consistencyMode == HabitConsistencyMode.SEMANAL) {
-                                        "$weeklyDoneCount/7 dias ($weeklyPercent%)"
-                                    } else {
-                                        "$monthlyDoneCount/$daysInMonth dias ($monthlyPercent%)"
-                                    },
-                                    fontSize = 12.sp,
-                                    color = SageAccent,
-                                    fontWeight = FontWeight.Bold
+                                    text = weekDayShortLabels[idx],
+                                    fontSize = 10.sp,
+                                    fontWeight = if (isToday) FontWeight.Bold else FontWeight.Medium,
+                                    color = if (isToday) RosePrimary else TextMuted
                                 )
-                                if (currentStreak > 0) {
-                                    Box(
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(6.dp))
-                                            .background(RoseLight)
-                                            .padding(horizontal = 6.dp, vertical = 1.dp)
-                                    ) {
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Box(
+                                    modifier = Modifier
+                                        .size(36.dp)
+                                        .clip(CircleShape)
+                                        .background(if (isDone) SageAccent else SageLight)
+                                        .border(
+                                            width = if (isSelectedDay && !isDone) 1.5.dp else 0.dp,
+                                            color = if (isSelectedDay && !isDone) RosePrimary else Color.Transparent,
+                                            shape = CircleShape
+                                        ),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    if (isDone) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Check,
+                                            contentDescription = "Concluído",
+                                            tint = Color.White,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    } else {
                                         Text(
-                                            text = "🔥 ${currentStreak}d seguidos",
-                                            fontSize = 10.sp,
+                                            text = date.dayOfMonth.toString(),
+                                            fontSize = 12.sp,
                                             fontWeight = FontWeight.SemiBold,
-                                            color = RosePrimary
+                                            color = TextDark
                                         )
                                     }
                                 }
                             }
                         }
-
-                        IconButton(
-                            onClick = {
-                                habits.remove(habit)
-                                onHabitsChanged()
-                            },
-                            modifier = Modifier.size(28.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.DeleteOutline,
-                                contentDescription = "Remover hábito",
-                                tint = TextMuted,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        }
                     }
-
-                    Spacer(modifier = Modifier.height(8.dp))
-
-                    // Barra de progresso visual da constância
-                    LinearProgressIndicator(
-                        progress = {
-                            if (consistencyMode == HabitConsistencyMode.SEMANAL) weeklyRatio else monthlyRatio
-                        },
+                } else {
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(6.dp)
-                            .clip(CircleShape),
-                        color = SageAccent,
-                        trackColor = SageLight
-                    )
-
-                    Spacer(modifier = Modifier.height(12.dp))
-
-                    if (consistencyMode == HabitConsistencyMode.SEMANAL) {
-                        // GRADE SEMANAL (7 dias com dia da semana + número do dia)
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            weekDates.forEachIndexed { idx, date ->
-                                val iso = date.toString()
-                                val isDone = completedSet.contains(iso)
-                                val isSelectedDay = date == selectedDate
-                                val isToday = date == LocalDate.now()
-
-                                Column(
-                                    horizontalAlignment = Alignment.CenterHorizontally,
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(12.dp))
-                                        .clickable {
-                                            if (isDone) habit.completedDates.remove(iso)
-                                            else habit.completedDates.add(iso)
-                                            onHabitsChanged()
-                                        }
-                                        .padding(2.dp)
-                                ) {
-                                    Text(
-                                        text = weekDayShortLabels[idx],
-                                        fontSize = 10.sp,
-                                        fontWeight = if (isToday) FontWeight.Bold else FontWeight.Medium,
-                                        color = if (isToday) RosePrimary else TextMuted
-                                    )
-                                    Spacer(modifier = Modifier.height(4.dp))
-                                    Box(
-                                        modifier = Modifier
-                                            .size(36.dp)
-                                            .clip(CircleShape)
-                                            .background(if (isDone) SageAccent else SageLight)
-                                            .border(
-                                                width = if (isSelectedDay && !isDone) 1.5.dp else 0.dp,
-                                                color = if (isSelectedDay && !isDone) RosePrimary else Color.Transparent,
-                                                shape = CircleShape
-                                            ),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        if (isDone) {
-                                            Icon(
-                                                imageVector = Icons.Rounded.Check,
-                                                contentDescription = "Concluído",
-                                                tint = Color.White,
-                                                modifier = Modifier.size(18.dp)
-                                            )
-                                        } else {
-                                            Text(
-                                                text = date.dayOfMonth.toString(),
-                                                fontSize = 12.sp,
-                                                fontWeight = FontWeight.SemiBold,
-                                                color = TextDark
-                                            )
-                                        }
-                                    }
-                                }
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(BgCream)
+                            .padding(10.dp)
+                    ) {
+                        Row(modifier = Modifier.fillMaxWidth()) {
+                            listOf("D", "S", "T", "Q", "Q", "S", "S").forEach { d ->
+                                Text(
+                                    text = d,
+                                    modifier = Modifier.weight(1f),
+                                    textAlign = TextAlign.Center,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = TextMuted
+                                )
                             }
                         }
-                    } else {
-                        // GRADE MENSAL (Mini-calendário interativo do mês inteiro)
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(14.dp))
-                                .background(BgCream)
-                                .padding(10.dp)
-                        ) {
-                            Row(modifier = Modifier.fillMaxWidth()) {
-                                listOf("D", "S", "T", "Q", "Q", "S", "S").forEach { d ->
-                                    Text(
-                                        text = d,
-                                        modifier = Modifier.weight(1f),
-                                        textAlign = TextAlign.Center,
-                                        fontSize = 10.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = TextMuted
-                                    )
-                                }
-                            }
-                            Spacer(modifier = Modifier.height(6.dp))
+                        Spacer(modifier = Modifier.height(6.dp))
 
-                            val totalCells = firstDayOffset + daysInMonth
-                            val rows = (totalCells + 6) / 7
+                        val totalCells = firstDayOffset + daysInMonth
+                        val rows = (totalCells + 6) / 7
 
-                            for (row in 0 until rows) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(vertical = 2.dp)
-                                ) {
-                                    for (col in 0 until 7) {
-                                        val cellIndex = row * 7 + col
-                                        val dayNum = cellIndex - firstDayOffset + 1
-                                        if (dayNum in 1..daysInMonth) {
-                                            val cellDate = yearMonth.atDay(dayNum)
-                                            val iso = cellDate.toString()
-                                            val isDone = completedSet.contains(iso)
-                                            val isToday = cellDate == LocalDate.now()
+                        for (row in 0 until rows) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 2.dp)
+                            ) {
+                                for (col in 0 until 7) {
+                                    val cellIndex = row * 7 + col
+                                    val dayNum = cellIndex - firstDayOffset + 1
+                                    if (dayNum in 1..daysInMonth) {
+                                        val cellDate = yearMonth.atDay(dayNum)
+                                        val iso = cellDate.toString()
+                                        val isDone = completedSet.contains(iso)
+                                        val isToday = cellDate == LocalDate.now()
 
-                                            Box(
-                                                modifier = Modifier
-                                                    .weight(1f)
-                                                    .aspectRatio(1f)
-                                                    .padding(2.dp)
-                                                    .clip(RoundedCornerShape(8.dp))
-                                                    .background(
-                                                        when {
-                                                            isDone -> SageAccent
-                                                            isToday -> RoseLight
-                                                            else -> CardWhite
-                                                        }
-                                                    )
-                                                    .border(
-                                                        width = if (isToday && !isDone) 1.dp else 0.dp,
-                                                        color = if (isToday && !isDone) RosePrimary else Color.Transparent,
-                                                        shape = RoundedCornerShape(8.dp)
-                                                    )
-                                                    .clickable {
-                                                        if (isDone) habit.completedDates.remove(iso)
-                                                        else habit.completedDates.add(iso)
-                                                        onHabitsChanged()
-                                                    },
-                                                contentAlignment = Alignment.Center
-                                            ) {
-                                                Text(
-                                                    text = dayNum.toString(),
-                                                    fontSize = 11.sp,
-                                                    fontWeight = if (isDone || isToday) FontWeight.Bold else FontWeight.Normal,
-                                                    color = if (isDone) Color.White else TextDark
+                                        Box(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .aspectRatio(1f)
+                                                .padding(2.dp)
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .background(
+                                                    when {
+                                                        isDone -> SageAccent
+                                                        isToday -> RoseLight
+                                                        else -> CardWhite
+                                                    }
                                                 )
-                                            }
-                                        } else {
-                                            Spacer(modifier = Modifier.weight(1f))
+                                                .border(
+                                                    width = if (isToday && !isDone) 1.dp else 0.dp,
+                                                    color = if (isToday && !isDone) RosePrimary else Color.Transparent,
+                                                    shape = RoundedCornerShape(8.dp)
+                                                )
+                                                .clickable {
+                                                    if (isDone) habit.completedDates.remove(iso)
+                                                    else habit.completedDates.add(iso)
+                                                    onHabitsChanged()
+                                                },
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Text(
+                                                text = dayNum.toString(),
+                                                fontSize = 11.sp,
+                                                fontWeight = if (isDone || isToday) FontWeight.Bold else FontWeight.Normal,
+                                                color = if (isDone) Color.White else TextDark
+                                            )
                                         }
+                                    } else {
+                                        Spacer(modifier = Modifier.weight(1f))
                                     }
                                 }
                             }
@@ -2082,383 +2279,360 @@ fun HabitTrackerSection(
     }
 }
 
-// ==================== DIÁRIO DE SENTIMENTOS POR DATA + OPÇÃO VER TODOS ====================
-@Composable
-fun MoodDiarySection(
+fun LazyListScope.moodDiaryItems(
     selectedDate: LocalDate,
+    moods: List<Pair<String, String>>,
+    selectedMood: Pair<String, String>,
+    onSelectMood: (Pair<String, String>) -> Unit,
+    reflectionText: String,
+    onReflectionChange: (String) -> Unit,
+    onClearReflection: () -> Unit,
+    showAllEntries: Boolean,
+    onToggleShowAll: (Boolean) -> Unit,
     entries: MutableList<MoodEntry>,
     onMoodsChanged: () -> Unit
 ) {
-    val moods = listOf(
-        "🌸" to "Tranquila",
-        "✨" to "Inspirada",
-        "🥰" to "Grata",
-        "😴" to "Cansada",
-        "🌧️" to "Sensível",
-        "🌿" to "Equilibrada"
-    )
-    var selectedMood by remember { mutableStateOf(moods[0]) }
-    var reflectionText by remember { mutableStateOf("") }
-    var showAllEntries by remember { mutableStateOf(false) }
-
     val selectedIso = selectedDate.toString()
-    val filteredEntries = remember(entries.toList(), selectedIso, showAllEntries) {
-        if (showAllEntries) entries.toList()
-        else entries.filter { it.isoDate == selectedIso }
-    }
+    val filteredEntries = if (showAllEntries) entries.toList()
+    else entries.filter { it.isoDate == selectedIso }
 
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
-        contentPadding = PaddingValues(top = 4.dp, bottom = 28.dp)
-    ) {
-        item {
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(18.dp),
-                colors = CardDefaults.cardColors(containerColor = CardWhite),
-                border = BorderStroke(1.dp, SandBeige)
-            ) {
-                Column(modifier = Modifier.padding(14.dp)) {
-                    Text(
-                        text = "Como você está se sentindo em ${selectedDate.format(DateTimeFormatter.ofPattern("dd/MM"))}?",
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = TextDark
-                    )
-                    Spacer(modifier = Modifier.height(10.dp))
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        moods.forEach { mood ->
-                            val isSelected = selectedMood == mood
-                            Column(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(14.dp))
-                                    .background(if (isSelected) RoseLight else BgCream)
-                                    .border(
-                                        1.dp,
-                                        if (isSelected) RosePrimary else Color.Transparent,
-                                        RoundedCornerShape(14.dp)
-                                    )
-                                    .clickable { selectedMood = mood }
-                                    .padding(horizontal = 12.dp, vertical = 8.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally
-                            ) {
-                                Text(text = mood.first, fontSize = 22.sp)
-                                Text(text = mood.second, fontSize = 11.sp, color = TextDark)
-                            }
-                        }
-                    }
-                    Spacer(modifier = Modifier.height(10.dp))
-                    OutlinedTextField(
-                        value = reflectionText,
-                        onValueChange = { reflectionText = it },
-                        placeholder = {
-                            Text("Escreva sobre o seu dia ou algo pelo qual é grata...", fontSize = 13.sp)
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                        minLines = 2,
-                        shape = RoundedCornerShape(14.dp),
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = RosePrimary,
-                            unfocusedBorderColor = SandBeige
-                        )
-                    )
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Button(
-                        onClick = {
-                            if (reflectionText.isNotBlank()) {
-                                entries.add(
-                                    0,
-                                    MoodEntry(
-                                        isoDate = selectedDate.toString(),
-                                        displayDate = selectedDate.format(DateTimeFormatter.ofPattern("dd/MM")),
-                                        moodEmoji = selectedMood.first,
-                                        moodLabel = selectedMood.second,
-                                        note = reflectionText.trim()
-                                    )
-                                )
-                                reflectionText = ""
-                                onMoodsChanged()
-                            }
-                        },
-                        modifier = Modifier.align(Alignment.End),
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFB8869B)),
-                        shape = RoundedCornerShape(12.dp)
-                    ) {
-                        Text("Salvar registro")
-                    }
-                }
-            }
-        }
-
-        item {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                FilterChip(
-                    selected = !showAllEntries,
-                    onClick = { showAllEntries = false },
-                    label = {
-                        Text(
-                            text = "Este dia (${entries.count { it.isoDate == selectedIso }})",
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                    },
-                    shape = RoundedCornerShape(12.dp),
-                    colors = FilterChipDefaults.filterChipColors(
-                        containerColor = CardWhite,
-                        selectedContainerColor = Color(0xFFB8869B),
-                        selectedLabelColor = Color.White
-                    )
-                )
-                FilterChip(
-                    selected = showAllEntries,
-                    onClick = { showAllEntries = true },
-                    label = {
-                        Text(
-                            text = "Ver todos (${entries.size})",
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                    },
-                    shape = RoundedCornerShape(12.dp),
-                    colors = FilterChipDefaults.filterChipColors(
-                        containerColor = CardWhite,
-                        selectedContainerColor = Color(0xFFB8869B),
-                        selectedLabelColor = Color.White
-                    )
-                )
-            }
-        }
-
-        if (filteredEntries.isEmpty()) {
-            item {
+    item(key = "mood_input_card") {
+        Card(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp),
+            shape = RoundedCornerShape(18.dp),
+            colors = CardDefaults.cardColors(containerColor = CardWhite),
+            border = BorderStroke(1.dp, SandBeige)
+        ) {
+            Column(modifier = Modifier.padding(14.dp)) {
                 Text(
-                    text = "Nenhum registro de sentimento para esta data.",
-                    fontSize = 13.sp,
-                    color = TextMuted,
-                    textAlign = TextAlign.Center,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = 16.dp)
+                    text = "Como você está se sentindo em ${selectedDate.format(DateTimeFormatter.ofPattern("dd/MM"))}?",
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = TextDark
                 )
-            }
-        }
-
-        items(filteredEntries, key = { it.id }) { entry ->
-            Card(
-                shape = RoundedCornerShape(16.dp),
-                colors = CardDefaults.cardColors(containerColor = CardWhite),
-                border = BorderStroke(1.dp, SandBeige)
-            ) {
+                Spacer(modifier = Modifier.height(10.dp))
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(14.dp),
-                    verticalAlignment = Alignment.Top
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Text(text = entry.moodEmoji, fontSize = 28.sp)
-                    Spacer(modifier = Modifier.width(12.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = entry.moodLabel,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 14.sp,
-                                color = TextDark
-                            )
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text(
-                                    text = entry.displayDate,
-                                    fontSize = 12.sp,
-                                    color = TextMuted
+                    moods.forEach { mood ->
+                        val isSelected = selectedMood == mood
+                        Column(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(if (isSelected) RoseLight else BgCream)
+                                .border(
+                                    1.dp,
+                                    if (isSelected) RosePrimary else Color.Transparent,
+                                    RoundedCornerShape(14.dp)
                                 )
-                                IconButton(
-                                    onClick = {
-                                        entries.remove(entry)
-                                        onMoodsChanged()
-                                    },
-                                    modifier = Modifier.size(24.dp)
-                                ) {
-                                    Icon(
-                                        Icons.Rounded.Close,
-                                        contentDescription = "Excluir registro",
-                                        tint = TextMuted,
-                                        modifier = Modifier.size(16.dp)
-                                    )
-                                }
+                                .clickable { onSelectMood(mood) }
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            Text(text = mood.first, fontSize = 22.sp)
+                            Text(text = mood.second, fontSize = 11.sp, color = TextDark)
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(10.dp))
+                OutlinedTextField(
+                    value = reflectionText,
+                    onValueChange = onReflectionChange,
+                    placeholder = {
+                        Text("Escreva sobre o seu dia ou algo pelo qual é grata...", fontSize = 13.sp)
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    minLines = 2,
+                    shape = RoundedCornerShape(14.dp),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = RosePrimary,
+                        unfocusedBorderColor = SandBeige
+                    )
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                Button(
+                    onClick = {
+                        if (reflectionText.isNotBlank()) {
+                            entries.add(
+                                0,
+                                MoodEntry(
+                                    isoDate = selectedDate.toString(),
+                                    displayDate = selectedDate.format(DateTimeFormatter.ofPattern("dd/MM")),
+                                    moodEmoji = selectedMood.first,
+                                    moodLabel = selectedMood.second,
+                                    note = reflectionText.trim()
+                                )
+                            )
+                            onClearReflection()
+                            onMoodsChanged()
+                        }
+                    },
+                    modifier = Modifier.align(Alignment.End),
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFB8869B)),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Text("Salvar registro")
+                }
+            }
+        }
+    }
+
+    item(key = "mood_filters") {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            FilterChip(
+                selected = !showAllEntries,
+                onClick = { onToggleShowAll(false) },
+                label = {
+                    Text(
+                        text = "Este dia (${entries.count { it.isoDate == selectedIso }})",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                },
+                shape = RoundedCornerShape(12.dp),
+                colors = FilterChipDefaults.filterChipColors(
+                    containerColor = CardWhite,
+                    selectedContainerColor = Color(0xFFB8869B),
+                    selectedLabelColor = Color.White
+                )
+            )
+            FilterChip(
+                selected = showAllEntries,
+                onClick = { onToggleShowAll(true) },
+                label = {
+                    Text(
+                        text = "Ver todos (${entries.size})",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                },
+                shape = RoundedCornerShape(12.dp),
+                colors = FilterChipDefaults.filterChipColors(
+                    containerColor = CardWhite,
+                    selectedContainerColor = Color(0xFFB8869B),
+                    selectedLabelColor = Color.White
+                )
+            )
+        }
+    }
+
+    if (filteredEntries.isEmpty()) {
+        item(key = "mood_empty") {
+            Text(
+                text = "Nenhum registro de sentimento para esta data.",
+                fontSize = 13.sp,
+                color = TextMuted,
+                textAlign = TextAlign.Center,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 16.dp)
+            )
+        }
+    }
+
+    items(filteredEntries, key = { it.id }) { entry ->
+        Card(
+            modifier = Modifier.padding(horizontal = 16.dp),
+            shape = RoundedCornerShape(16.dp),
+            colors = CardDefaults.cardColors(containerColor = CardWhite),
+            border = BorderStroke(1.dp, SandBeige)
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(14.dp),
+                verticalAlignment = Alignment.Top
+            ) {
+                Text(text = entry.moodEmoji, fontSize = 28.sp)
+                Spacer(modifier = Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = entry.moodLabel,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 14.sp,
+                            color = TextDark
+                        )
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                text = entry.displayDate,
+                                fontSize = 12.sp,
+                                color = TextMuted
+                            )
+                            IconButton(
+                                onClick = {
+                                    entries.remove(entry)
+                                    onMoodsChanged()
+                                },
+                                modifier = Modifier.size(24.dp)
+                            ) {
+                                Icon(
+                                    Icons.Rounded.Close,
+                                    contentDescription = "Excluir registro",
+                                    tint = TextMuted,
+                                    modifier = Modifier.size(16.dp)
+                                )
                             }
                         }
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(text = entry.note, fontSize = 13.sp, color = TextDark)
                     }
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(text = entry.note, fontSize = 13.sp, color = TextDark)
                 }
             }
         }
     }
 }
 
-// ==================== NOTAS RÁPIDAS COM CATEGORIAS PERSONALIZÁVEIS ====================
-@Composable
-fun NotesSection(
+fun LazyListScope.notesItems(
+    noteTitle: String,
+    onNoteTitleChange: (String) -> Unit,
+    noteContent: String,
+    onNoteContentChange: (String) -> Unit,
+    onClearNoteInputs: () -> Unit,
+    selectedCategory: String,
+    onSelectCategory: (String) -> Unit,
+    filterCategory: String,
+    onSelectFilter: (String) -> Unit,
+    categories: List<String>,
+    onOpenNewCategoryDialog: () -> Unit,
+    onDeleteCategory: (String) -> Unit,
     notes: MutableList<NoteItem>,
-    onNotesChanged: () -> Unit,
-    categories: MutableList<String>,
-    onCategoriesChanged: () -> Unit
+    onNotesChanged: () -> Unit
 ) {
     val noteAccent = Color(0xFF9C8E86)
-    var title by remember { mutableStateOf("") }
-    var content by remember { mutableStateOf("") }
-    var selectedCategoryForNew by remember {
-        mutableStateOf(categories.firstOrNull() ?: "Geral")
-    }
-    var filterCategory by remember { mutableStateOf("Todas") }
-    var showNewCategoryDialog by remember { mutableStateOf(false) }
+    val filteredNotes = if (filterCategory == "Todas") notes.toList()
+    else notes.filter { it.category.equals(filterCategory, ignoreCase = true) }
 
-    if (showNewCategoryDialog) {
-        NewCategoryDialog(
-            title = "Nova Categoria de Notas",
-            placeholder = "Ex: Estudos, Viagem, Livros...",
-            accentColor = noteAccent,
-            onDismiss = { showNewCategoryDialog = false },
-            onConfirm = { newCat ->
-                val formatted = newCat.trim().replaceFirstChar { it.uppercase() }
-                if (formatted.isNotEmpty() && categories.none { it.equals(formatted, ignoreCase = true) }) {
-                    categories.add(formatted)
-                    onCategoriesChanged()
-                }
-                selectedCategoryForNew = formatted
-                showNewCategoryDialog = false
-            }
-        )
-    }
-
-    val filteredNotes = remember(notes.toList(), filterCategory) {
-        if (filterCategory == "Todas") notes.toList()
-        else notes.filter { it.category.equals(filterCategory, ignoreCase = true) }
-    }
-
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
-        contentPadding = PaddingValues(top = 4.dp, bottom = 28.dp)
-    ) {
-        item {
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(18.dp),
-                colors = CardDefaults.cardColors(containerColor = CardWhite),
-                border = BorderStroke(1.dp, SandBeige)
-            ) {
-                Column(modifier = Modifier.padding(14.dp)) {
-                    OutlinedTextField(
-                        value = title,
-                        onValueChange = { title = it },
-                        placeholder = { Text("Título da nota...", fontSize = 13.sp) },
-                        modifier = Modifier.fillMaxWidth(),
-                        singleLine = true,
-                        shape = RoundedCornerShape(12.dp),
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = noteAccent,
-                            unfocusedBorderColor = SandBeige
-                        )
+    item(key = "notes_input_card") {
+        Card(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp),
+            shape = RoundedCornerShape(18.dp),
+            colors = CardDefaults.cardColors(containerColor = CardWhite),
+            border = BorderStroke(1.dp, SandBeige)
+        ) {
+            Column(modifier = Modifier.padding(14.dp)) {
+                OutlinedTextField(
+                    value = noteTitle,
+                    onValueChange = onNoteTitleChange,
+                    placeholder = { Text("Título da nota...", fontSize = 13.sp) },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = noteAccent,
+                        unfocusedBorderColor = SandBeige
                     )
-                    Spacer(modifier = Modifier.height(8.dp))
-                    OutlinedTextField(
-                        value = content,
-                        onValueChange = { content = it },
-                        placeholder = { Text("Escreva sua anotação...", fontSize = 13.sp) },
-                        modifier = Modifier.fillMaxWidth(),
-                        minLines = 2,
-                        shape = RoundedCornerShape(12.dp),
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = noteAccent,
-                            unfocusedBorderColor = SandBeige
-                        )
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = noteContent,
+                    onValueChange = onNoteContentChange,
+                    placeholder = { Text("Escreva sua anotação...", fontSize = 13.sp) },
+                    modifier = Modifier.fillMaxWidth(),
+                    minLines = 2,
+                    shape = RoundedCornerShape(12.dp),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = noteAccent,
+                        unfocusedBorderColor = SandBeige
                     )
-                    Spacer(modifier = Modifier.height(10.dp))
+                )
+                Spacer(modifier = Modifier.height(10.dp))
 
-                    Text(
-                        text = "Categoria da nota:",
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = TextMuted
-                    )
-                    Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "Categoria da nota:",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = TextMuted
+                )
+                Spacer(modifier = Modifier.height(4.dp))
 
-                    CategorySelectorRow(
-                        categories = categories,
-                        selectedCategory = selectedCategoryForNew,
-                        accentColor = noteAccent,
-                        onSelectCategory = { selectedCategoryForNew = it },
-                        onOpenNewCategoryDialog = { showNewCategoryDialog = true },
-                        onDeleteCategory = { catToRemove ->
-                            if (categories.size > 1) {
-                                categories.remove(catToRemove)
-                                onCategoriesChanged()
-                                if (selectedCategoryForNew == catToRemove) {
-                                    selectedCategoryForNew = categories.first()
-                                }
-                                if (filterCategory == catToRemove) {
-                                    filterCategory = "Todas"
-                                }
-                            }
-                        }
-                    )
+                CategorySelectorRow(
+                    categories = categories,
+                    selectedCategory = selectedCategory,
+                    accentColor = noteAccent,
+                    onSelectCategory = onSelectCategory,
+                    onOpenNewCategoryDialog = onOpenNewCategoryDialog,
+                    onDeleteCategory = onDeleteCategory
+                )
 
-                    Spacer(modifier = Modifier.height(10.dp))
+                Spacer(modifier = Modifier.height(10.dp))
 
-                    Button(
-                        onClick = {
-                            if (title.isNotBlank() || content.isNotBlank()) {
-                                notes.add(
-                                    0,
-                                    NoteItem(
-                                        title = title.ifBlank { "Nota rápida" },
-                                        content = content.trim(),
-                                        date = LocalDate.now().format(DateTimeFormatter.ofPattern("dd/MM")),
-                                        category = selectedCategoryForNew
-                                    )
+                Button(
+                    onClick = {
+                        if (noteTitle.isNotBlank() || noteContent.isNotBlank()) {
+                            notes.add(
+                                0,
+                                NoteItem(
+                                    title = noteTitle.ifBlank { "Nota rápida" },
+                                    content = noteContent.trim(),
+                                    date = LocalDate.now().format(DateTimeFormatter.ofPattern("dd/MM")),
+                                    category = selectedCategory
                                 )
-                                title = ""
-                                content = ""
-                                onNotesChanged()
-                            }
-                        },
-                        modifier = Modifier.align(Alignment.End),
-                        colors = ButtonDefaults.buttonColors(containerColor = noteAccent),
-                        shape = RoundedCornerShape(12.dp)
-                    ) {
-                        Text("Guardar nota")
-                    }
+                            )
+                            onClearNoteInputs()
+                            onNotesChanged()
+                        }
+                    },
+                    modifier = Modifier.align(Alignment.End),
+                    colors = ButtonDefaults.buttonColors(containerColor = noteAccent),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Text("Guardar nota")
                 }
             }
         }
+    }
 
-        item {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
+    item(key = "notes_filters") {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            FilterChip(
+                selected = filterCategory == "Todas",
+                onClick = { onSelectFilter("Todas") },
+                label = {
+                    Text(
+                        text = "Todas (${notes.size})",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                },
+                shape = RoundedCornerShape(12.dp),
+                colors = FilterChipDefaults.filterChipColors(
+                    containerColor = CardWhite,
+                    selectedContainerColor = noteAccent,
+                    selectedLabelColor = Color.White
+                )
+            )
+
+            categories.forEach { cat ->
+                val count = notes.count { it.category.equals(cat, ignoreCase = true) }
                 FilterChip(
-                    selected = filterCategory == "Todas",
-                    onClick = { filterCategory = "Todas" },
+                    selected = filterCategory == cat,
+                    onClick = { onSelectFilter(cat) },
                     label = {
                         Text(
-                            text = "Todas (${notes.size})",
+                            text = "$cat ($count)",
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold
                         )
@@ -2470,103 +2644,83 @@ fun NotesSection(
                         selectedLabelColor = Color.White
                     )
                 )
-
-                categories.forEach { cat ->
-                    val count = notes.count { it.category.equals(cat, ignoreCase = true) }
-                    FilterChip(
-                        selected = filterCategory == cat,
-                        onClick = { filterCategory = cat },
-                        label = {
-                            Text(
-                                text = "$cat ($count)",
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                        },
-                        shape = RoundedCornerShape(12.dp),
-                        colors = FilterChipDefaults.filterChipColors(
-                            containerColor = CardWhite,
-                            selectedContainerColor = noteAccent,
-                            selectedLabelColor = Color.White
-                        )
-                    )
-                }
             }
         }
+    }
 
-        if (filteredNotes.isEmpty()) {
-            item {
-                Text(
-                    text = "Nenhuma nota nesta categoria.",
-                    fontSize = 13.sp,
-                    color = TextMuted,
-                    textAlign = TextAlign.Center,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = 18.dp)
-                )
-            }
+    if (filteredNotes.isEmpty()) {
+        item(key = "notes_empty") {
+            Text(
+                text = "Nenhuma nota nesta categoria.",
+                fontSize = 13.sp,
+                color = TextMuted,
+                textAlign = TextAlign.Center,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 18.dp)
+            )
         }
+    }
 
-        items(filteredNotes, key = { it.id }) { note ->
-            Card(
-                shape = RoundedCornerShape(16.dp),
-                colors = CardDefaults.cardColors(containerColor = CardWhite),
-                border = BorderStroke(1.dp, SandBeige)
-            ) {
-                Column(modifier = Modifier.padding(14.dp)) {
+    items(filteredNotes, key = { it.id }) { note ->
+        Card(
+            modifier = Modifier.padding(horizontal = 16.dp),
+            shape = RoundedCornerShape(16.dp),
+            colors = CardDefaults.cardColors(containerColor = CardWhite),
+            border = BorderStroke(1.dp, SandBeige)
+        ) {
+            Column(modifier = Modifier.padding(14.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier.weight(1f),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Row(
-                            modifier = Modifier.weight(1f),
-                            verticalAlignment = Alignment.CenterVertically
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(noteAccent.copy(alpha = 0.14f))
+                                .padding(horizontal = 8.dp, vertical = 2.dp)
                         ) {
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(noteAccent.copy(alpha = 0.14f))
-                                    .padding(horizontal = 8.dp, vertical = 2.dp)
-                            ) {
-                                Text(
-                                    text = note.category,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = noteAccent
-                                )
-                            }
-                            Spacer(modifier = Modifier.width(8.dp))
                             Text(
-                                text = note.title,
+                                text = note.category,
+                                fontSize = 11.sp,
                                 fontWeight = FontWeight.Bold,
-                                fontSize = 15.sp,
-                                color = TextDark,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
+                                color = noteAccent
                             )
                         }
-                        IconButton(
-                            onClick = {
-                                notes.remove(note)
-                                onNotesChanged()
-                            },
-                            modifier = Modifier.size(24.dp)
-                        ) {
-                            Icon(
-                                Icons.Rounded.Close,
-                                contentDescription = "Excluir nota",
-                                tint = TextMuted,
-                                modifier = Modifier.size(16.dp)
-                            )
-                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = note.title,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 15.sp,
+                            color = TextDark,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
-                    Spacer(modifier = Modifier.height(6.dp))
-                    Text(text = note.content, fontSize = 13.sp, color = TextDark)
-                    Spacer(modifier = Modifier.height(6.dp))
-                    Text(text = note.date, fontSize = 11.sp, color = TextMuted)
+                    IconButton(
+                        onClick = {
+                            notes.remove(note)
+                            onNotesChanged()
+                        },
+                        modifier = Modifier.size(24.dp)
+                    ) {
+                        Icon(
+                            Icons.Rounded.Close,
+                            contentDescription = "Excluir nota",
+                            tint = TextMuted,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
                 }
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(text = note.content, fontSize = 13.sp, color = TextDark)
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(text = note.date, fontSize = 11.sp, color = TextMuted)
             }
         }
     }
