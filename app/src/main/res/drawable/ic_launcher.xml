@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Fundo creme suave -->
+    <path
+        android:fillColor="#FAF7F5"
+        android:pathData="M0,0h108v108h-108z" />
+
+    <!-- Círculo decorativo suave -->
+    <path
+        android:fillColor="#F6E6E8"
+        android:pathData="M54,54m-40,0a40,40 0,1 1,80 0a40,40 0,1 1,-80 0" />
+
+    <!-- Capa do Planner (Rosé) -->
+    <path
+        android:fillColor="#C87D87"
+        android:pathData="M34,26h40c4.4,0 8,3.6 8,8v42c0,4.4 -3.6,8 -8,8H34c-4.4,0 -8,-3.6 -8,-8V34C26,29.6 29.6,26 34,26z" />
+
+    <!-- Página interna branca -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M34,34h40v42H34z" />
+
+    <!-- Argolas do planner (Dourado) -->
+    <path
+        android:fillColor="#C99E76"
+        android:pathData="M38,22h4v8h-4zM52,22h4v8h-4zM66,22h4v8h-4z" />
+
+    <!-- Linhas de tarefas -->
+    <path
+        android:fillColor="#EFE9E4"
+        android:pathData="M46,43h22v3H46zM46,53h22v3H46zM46,63h15v3H46z" />
+
+    <!-- Checks concluídos (Verde Sálvia) -->
+    <path
+        android:fillColor="#8FA893"
+        android:pathData="M39,42.5h4v4h-4zM39,52.5h4v4h-4z" />
+
+    <!-- Coração / Destaque no canto inferior -->
+    <path
+        android:fillColor="#D96B78"
+        android:pathData="M65,64.5c-1.1,-1.1 -2.9,-1.1 -4,0l-0.5,0.5l-0.5,-0.5c-1.1,-1.1 -2.9,-1.1 -4,0c-1.1,1.1 -1.1,2.9 0,4l4.5,4.5l4.5,-4.5C66.1,67.4 66.1,65.6 65,64.5z" />
+</vector>
