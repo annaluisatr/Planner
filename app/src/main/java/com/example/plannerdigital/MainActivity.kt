@@ -13,6 +13,10 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.Typeface
+import android.graphics.pdf.PdfDocument
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -70,6 +74,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -99,16 +104,16 @@ val RosePrimary = Color(0xFFC87D87)
 val RoseLight = Color(0xFFF6E6E8)
 
 // Cores distintas para o calendário e legenda
-val PeriodCoral = Color(0xFFC82333)      // Vermelho carmim intenso (Menstruação)
-val PeriodSoftBg = Color(0xFFFADBD8)     // Fundo vermelho suave (Previsão)
-val FertileSage = Color(0xFF2E7D32)      // Verde folha (Período fértil)
+val PeriodCoral = Color(0xFFC82333)
+val PeriodSoftBg = Color(0xFFFADBD8)
+val FertileSage = Color(0xFF2E7D32)
 val FertileSoftBg = Color(0xFFE0F2E1)
-val TodayAmber = Color(0xFFD97706)       // Âmbar / Dourado (Dia atual - Hoje)
+val TodayAmber = Color(0xFFD97706)
 val TodaySoftBg = Color(0xFFFEF3C7)
-val TaskDotBlue = Color(0xFF2563EB)      // Azul safira (Bolinha de Tarefas)
-val HabitDotGreen = Color(0xFF16A34A)    // Verde esmeralda (Bolinha de Hábitos)
-val MoodDotViolet = Color(0xFF7C3AED)    // Roxo violeta profundo (Bolinha de Diário)
-val CycleLogPink = Color(0xFFDB2777)     // Rosa magenta (Registro de ciclo / relação / muco / TPM)
+val TaskDotBlue = Color(0xFF2563EB)
+val HabitDotGreen = Color(0xFF16A34A)
+val MoodDotViolet = Color(0xFF7C3AED)
+val CycleLogPink = Color(0xFFDB2777)
 
 val SageAccent = Color(0xFF8FA893)
 val SageLight = Color(0xFFE9F0EA)
@@ -135,7 +140,7 @@ class BootCompletedReceiver : BroadcastReceiver() {
     }
 }
 
-// ==================== RECEPTOR DE NOTIFICAÇÕES (MEDICAÇÕES & TAREFAS) ====================
+// ==================== RECEPTOR DE NOTIFICAÇÕES ====================
 class PlannerReminderReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val title = intent.getStringExtra("title") ?: "Lembrete do Planner"
@@ -291,7 +296,7 @@ object ReminderScheduler {
     }
 }
 
-// ==================== AUTENTICAÇÃO BIOMÉTRICA / PIN DO APARELHO ====================
+// ==================== AUTENTICAÇÃO BIOMÉTRICA ====================
 object BiometricLockHelper {
     private const val ALLOWED_AUTHENTICATORS =
         BiometricManager.Authenticators.BIOMETRIC_STRONG or
@@ -338,13 +343,225 @@ object BiometricLockHelper {
     }
 }
 
+// ==================== GERADOR DE PDF NATIVO (MENSAL & DIÁRIO) ====================
+object PlannerPdfExporter {
+    fun exportAndShareMonthlyReport(
+        context: Context,
+        yearMonth: YearMonth,
+        storage: PlannerStorage,
+        habits: List<HabitItem>,
+        moodEntries: List<MoodEntry>,
+        periodDays: List<String>,
+        cycleDayLogs: Map<String, CycleDayLog>,
+        autoCycleLength: Int
+    ) {
+        try {
+            val localePt = Locale("pt", "BR")
+            val monthName = yearMonth.month.getDisplayName(TextStyle.FULL, localePt)
+                .replaceFirstChar { it.uppercase() }
+            val monthPrefix = yearMonth.toString()
+
+            val pdf = PdfDocument()
+            val pageInfo = PdfDocument.PageInfo.Builder(595, 842, 1).create()
+            var page = pdf.startPage(pageInfo)
+            var canvas: Canvas = page.canvas
+
+            val titlePaint = Paint().apply {
+                color = RosePrimary.toArgb()
+                textSize = 22f
+                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            }
+            val sectionPaint = Paint().apply {
+                color = TextDark.toArgb()
+                textSize = 14f
+                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            }
+            val bodyPaint = Paint().apply {
+                color = TextDark.toArgb()
+                textSize = 11f
+            }
+            val mutedPaint = Paint().apply {
+                color = TextMuted.toArgb()
+                textSize = 10f
+            }
+            val linePaint = Paint().apply {
+                color = SandBeige.toArgb()
+                strokeWidth = 2f
+            }
+
+            var y = 52f
+            fun ensureSpace(needed: Float) {
+                if (y + needed > 790f) {
+                    pdf.finishPage(page)
+                    page = pdf.startPage(pageInfo)
+                    canvas = page.canvas
+                    y = 50f
+                }
+            }
+
+            canvas.drawText("Meu Planner • Resumo de $monthName ${yearMonth.year}", 40f, y, titlePaint)
+            y += 18f
+            canvas.drawText(
+                "Gerado em ${LocalDate.now().format(DateTimeFormatter.ofPattern("dd/MM/yyyy"))}",
+                40f,
+                y,
+                mutedPaint
+            )
+            y += 14f
+            canvas.drawLine(40f, y, 555f, y, linePaint)
+            y += 24f
+
+            // Metas do mês
+            val goals = storage.loadCheckList("monthly_goals_$monthPrefix", emptyList())
+            canvas.drawText("1. Metas & Focos do Mês (${goals.size})", 40f, y, sectionPaint)
+            y += 18f
+            if (goals.isEmpty()) {
+                canvas.drawText("Nenhuma meta registrada neste mês.", 48f, y, mutedPaint)
+                y += 18f
+            } else {
+                goals.forEach { g ->
+                    ensureSpace(18f)
+                    val mark = if (g.isDone) "[✓]" else "[  ]"
+                    canvas.drawText("$mark ${g.text}", 48f, y, bodyPaint)
+                    y += 16f
+                }
+            }
+            y += 12f
+
+            // Contas fixas
+            ensureSpace(40f)
+            val bills = storage.loadBills("monthly_bills_$monthPrefix", emptyList())
+            val totalBills = bills.sumOf { it.amount }
+            val paidBills = bills.filter { it.isPaid }.sumOf { it.amount }
+            canvas.drawText(
+                "2. Contas Fixas (Pago: R$ ${String.format(localePt, "%.2f", paidBills)} / Total: R$ ${String.format(localePt, "%.2f", totalBills)})",
+                40f,
+                y,
+                sectionPaint
+            )
+            y += 18f
+            if (bills.isEmpty()) {
+                canvas.drawText("Nenhuma conta fixa cadastrada.", 48f, y, mutedPaint)
+                y += 18f
+            } else {
+                bills.forEach { b ->
+                    ensureSpace(18f)
+                    val status = if (b.isPaid) "PAGA" else "ABERTA"
+                    val due = if (b.dueDay.isNotEmpty()) " • Venc. dia ${b.dueDay}" else ""
+                    canvas.drawText(
+                        "• ${b.title}: R$ ${String.format(localePt, "%.2f", b.amount)}$due ($status)",
+                        48f,
+                        y,
+                        bodyPaint
+                    )
+                    y += 16f
+                }
+            }
+            y += 12f
+
+            // Hábitos
+            ensureSpace(40f)
+            val daysInMonth = yearMonth.lengthOfMonth()
+            canvas.drawText("3. Constância de Hábitos", 40f, y, sectionPaint)
+            y += 18f
+            if (habits.isEmpty()) {
+                canvas.drawText("Nenhum hábito cadastrado.", 48f, y, mutedPaint)
+                y += 18f
+            } else {
+                habits.forEach { h ->
+                    ensureSpace(18f)
+                    val doneCount = h.completedDates.count { it.startsWith(monthPrefix) }
+                    val pct = (doneCount * 100) / daysInMonth
+                    canvas.drawText("• ${h.name}: $doneCount de $daysInMonth dias ($pct%)", 48f, y, bodyPaint)
+                    y += 16f
+                }
+            }
+            y += 12f
+
+            // Ciclo menstrual
+            ensureSpace(40f)
+            val monthPeriodCount = periodDays.count { it.startsWith(monthPrefix) }
+            val monthLogs = cycleDayLogs.values.filter { it.isoDate.startsWith(monthPrefix) && it.hasAnyDetail() }
+            canvas.drawText("4. Saúde & Ciclo Menstrual (Média: $autoCycleLength dias)", 40f, y, sectionPaint)
+            y += 18f
+            canvas.drawText("• Dias de menstruação marcados no mês: $monthPeriodCount", 48f, y, bodyPaint)
+            y += 16f
+            monthLogs.sortedBy { it.isoDate }.forEach { log ->
+                ensureSpace(18f)
+                val dayStr = runCatching { LocalDate.parse(log.isoDate).format(DateTimeFormatter.ofPattern("dd/MM")) }.getOrDefault(log.isoDate)
+                val details = buildList {
+                    if (log.flowIntensity.isNotEmpty()) add("Fluxo: ${log.flowIntensity}")
+                    if (log.cervicalMucus.isNotEmpty()) add("Muco: ${log.cervicalMucus}")
+                    if (log.hadSex) add("Relação")
+                    if (log.pmsSymptoms.isNotEmpty()) add("TPM: ${log.pmsSymptoms.joinToString(", ")}")
+                }.joinToString(" | ")
+                canvas.drawText("• Dia $dayStr: $details", 48f, y, bodyPaint)
+                y += 16f
+            }
+            y += 12f
+
+            // Páginas do diário no mês
+            ensureSpace(40f)
+            val monthDiaries = moodEntries.filter { it.isoDate.startsWith(monthPrefix) }.reversed()
+            canvas.drawText("5. Registros do Diário no Mês (${monthDiaries.size})", 40f, y, sectionPaint)
+            y += 18f
+            if (monthDiaries.isEmpty()) {
+                canvas.drawText("Nenhuma página escrita no diário neste mês.", 48f, y, mutedPaint)
+            } else {
+                monthDiaries.forEach { entry ->
+                    ensureSpace(36f)
+                    val header = "${entry.displayDate} • ${entry.moodEmoji} ${entry.moodLabel}" +
+                        if (entry.title.isNotEmpty()) " — ${entry.title}" else ""
+                    canvas.drawText(header, 48f, y, sectionPaint)
+                    y += 15f
+                    val snippet = entry.note.replace("\n", " ").take(95)
+                    if (snippet.isNotEmpty()) {
+                        canvas.drawText(snippet, 56f, y, bodyPaint)
+                        y += 16f
+                    }
+                }
+            }
+
+            pdf.finishPage(page)
+
+            val pdfDir = File(context.cacheDir, "pdfs")
+            if (!pdfDir.exists()) pdfDir.mkdirs()
+            val outFile = File(pdfDir, "MeuPlanner_${yearMonth}.pdf")
+            FileOutputStream(outFile).use { fos ->
+                pdf.writeTo(fos)
+            }
+            pdf.close()
+
+            val uri = FileProvider.getUriForFile(
+                context,
+                "${context.packageName}.fileprovider",
+                outFile
+            )
+            val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                type = "application/pdf"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            context.startActivity(Intent.createChooser(shareIntent, "Compartilhar ou Salvar PDF"))
+        } catch (_: Exception) {
+            Toast.makeText(context, "Não foi possível gerar o PDF agora.", Toast.LENGTH_LONG).show()
+        }
+    }
+}
+
 class MainActivity : FragmentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val initialSectionName = intent?.getStringExtra("open_section")
+        val initialViewName = intent?.getStringExtra("open_view")
+
         setContent {
             PlannerAppTheme {
                 PlannerSecurityGate {
-                    PlannerMainScreen()
+                    PlannerMainScreen(
+                        initialSectionName = initialSectionName,
+                        initialViewName = initialViewName
+                    )
                 }
             }
         }
@@ -518,7 +735,7 @@ enum class PlannerSection(
     TAREFAS(
         "Tarefas",
         "Lista de Tarefas do Dia",
-        "Organize suas prioridades, horários e pendências sem data",
+        "Organize prioridades, recorrências, horários e pendências sem data",
         Icons.Rounded.CheckCircleOutline,
         RosePrimary
     ),
@@ -573,12 +790,33 @@ enum class PlannerSection(
     )
 }
 
+enum class TaskRecurrence(val code: String, val label: String) {
+    NONE("", "Uma vez"),
+    DAILY("DAILY", "Todo dia"),
+    WEEKDAYS("WEEKDAYS", "Seg a Sex"),
+    WEEKLY("WEEKLY", "Semanal"),
+    MONTHLY("MONTHLY", "Mensal");
+
+    companion object {
+        fun fromCode(code: String): TaskRecurrence =
+            entries.find { it.code == code } ?: NONE
+    }
+}
+
+data class RecurringTaskRule(
+    val id: Long = System.nanoTime(),
+    val text: String,
+    val recurrence: TaskRecurrence,
+    val startDateIso: String
+)
+
 data class CheckItem(
     val id: Long = System.nanoTime(),
     val text: String,
     val isDone: Boolean = false,
     val tag: String = "",
-    val reminderTime: String = ""
+    val reminderTime: String = "",
+    val recurrenceCode: String = ""
 )
 
 data class MedicationReminderItem(
@@ -597,7 +835,6 @@ data class HabitItem(
     val completedDates: MutableList<String> = mutableStateListOf()
 )
 
-// ==================== REGISTRO DETALHADO DO CICLO MENSTRUAL ====================
 data class CycleDayLog(
     val isoDate: String,
     val flowIntensity: String = "",
@@ -616,7 +853,6 @@ data class CycleDayLog(
     }
 }
 
-// ==================== ESTRUTURA DO DIÁRIO RICO (SPANS + FOTOS) ====================
 data class RichSpanData(
     val start: Int,
     val end: Int,
@@ -662,7 +898,16 @@ data class MonthlyMemoryItem(
     val highlight: String
 )
 
-// ==================== HELPERS DE TEXTO RICO & FOTOS DO DIÁRIO ====================
+data class GlobalSearchResult(
+    val categoryLabel: String,
+    val title: String,
+    val subtitle: String,
+    val badgeColor: Color,
+    val targetDate: LocalDate? = null,
+    val targetSection: PlannerSection? = null
+)
+
+// ==================== HELPERS DE TEXTO RICO & FOTOS ====================
 fun buildRichAnnotatedString(text: String, spans: List<RichSpanData>): AnnotatedString {
     return buildAnnotatedString {
         append(text)
@@ -697,9 +942,7 @@ fun adjustSpansForTextEdit(
     if (oldText == newText) return oldSpans
     var prefix = 0
     val minLen = minOf(oldText.length, newText.length)
-    while (prefix < minLen && oldText[prefix] == newText[prefix]) {
-        prefix++
-    }
+    while (prefix < minLen && oldText[prefix] == newText[prefix]) prefix++
     var oldSuffix = oldText.length
     var newSuffix = newText.length
     while (oldSuffix > prefix && newSuffix > prefix && oldText[oldSuffix - 1] == newText[newSuffix - 1]) {
@@ -710,16 +953,8 @@ fun adjustSpansForTextEdit(
     return oldSpans.mapNotNull { sp ->
         var s = sp.start
         var e = sp.end
-        if (s >= oldSuffix) {
-            s += delta
-        } else if (s > prefix) {
-            s = prefix
-        }
-        if (e >= oldSuffix) {
-            e += delta
-        } else if (e > prefix) {
-            e = (prefix + (newSuffix - prefix)).coerceAtLeast(s)
-        }
+        if (s >= oldSuffix) s += delta else if (s > prefix) s = prefix
+        if (e >= oldSuffix) e += delta else if (e > prefix) e = (prefix + (newSuffix - prefix)).coerceAtLeast(s)
         s = s.coerceIn(0, newText.length)
         e = e.coerceIn(s, newText.length)
         if (s < e) sp.copy(start = s, end = e) else null
@@ -787,7 +1022,6 @@ object DiaryPhotoStorage {
     }
 }
 
-// ==================== CÁLCULO AUTOMÁTICO DO CICLO MENSTRUAL ====================
 fun calculateAutomaticCycleLength(periodDays: List<String>, fallbackLength: Int = 28): Pair<Int, Boolean> {
     val sortedDates = periodDays
         .mapNotNull { runCatching { LocalDate.parse(it) }.getOrNull() }
@@ -795,31 +1029,223 @@ fun calculateAutomaticCycleLength(periodDays: List<String>, fallbackLength: Int 
         .sorted()
 
     val cycleStarts = sortedDates.filter { d -> !sortedDates.contains(d.minusDays(1)) }
-    if (cycleStarts.size < 2) {
-        return fallbackLength to false
-    }
+    if (cycleStarts.size < 2) return fallbackLength to false
 
     val intervals = cycleStarts
         .zipWithNext { startA, startB -> ChronoUnit.DAYS.between(startA, startB).toInt() }
         .filter { it in 18..55 }
 
-    return if (intervals.isEmpty()) {
-        fallbackLength to false
-    } else {
-        Math.round(intervals.average()).toInt() to true
-    }
+    return if (intervals.isEmpty()) fallbackLength to false else Math.round(intervals.average()).toInt() to true
 }
 
-// ==================== PERSISTÊNCIA LOCAL + REAGENDAMENTO + BACKUP ====================
+// ==================== PERSISTÊNCIA LOCAL + BUSCA + RECORRÊNCIA ====================
 class PlannerStorage(private val context: Context) {
     private val prefs = context.getSharedPreferences("planner_digital_prefs", Context.MODE_PRIVATE)
 
-    fun isBiometricLockEnabled(): Boolean {
-        return prefs.getBoolean("biometric_lock_enabled", false)
-    }
+    fun isBiometricLockEnabled(): Boolean = prefs.getBoolean("biometric_lock_enabled", false)
 
     fun setBiometricLockEnabled(enabled: Boolean) {
         prefs.edit().putBoolean("biometric_lock_enabled", enabled).apply()
+    }
+
+    fun saveRecurringRules(rules: List<RecurringTaskRule>) {
+        val arr = JSONArray()
+        rules.forEach { r ->
+            arr.put(
+                JSONObject().apply {
+                    put("id", r.id)
+                    put("text", r.text)
+                    put("recurrence", r.recurrence.code)
+                    put("startDateIso", r.startDateIso)
+                }
+            )
+        }
+        prefs.edit().putString("recurring_task_rules_v1", arr.toString()).apply()
+    }
+
+    fun loadRecurringRules(): List<RecurringTaskRule> {
+        val raw = prefs.getString("recurring_task_rules_v1", null) ?: return emptyList()
+        return try {
+            val arr = JSONArray(raw)
+            List(arr.length()) { i ->
+                val obj = arr.getJSONObject(i)
+                RecurringTaskRule(
+                    id = obj.optLong("id", System.nanoTime() + i),
+                    text = obj.getString("text"),
+                    recurrence = TaskRecurrence.fromCode(obj.optString("recurrence", "")),
+                    startDateIso = obj.optString("startDateIso", LocalDate.now().toString())
+                )
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    fun getTasksForDateWithRecurrence(date: LocalDate, defaultToday: List<CheckItem>): List<CheckItem> {
+        val key = "daily_tasks_$date"
+        val existing = loadCheckList(key, defaultToday).toMutableList()
+        val rules = loadRecurringRules()
+        var modified = false
+
+        rules.forEach { rule ->
+            val startDate = runCatching { LocalDate.parse(rule.startDateIso) }.getOrNull() ?: return@forEach
+            if (!date.isBefore(startDate)) {
+                val matches = when (rule.recurrence) {
+                    TaskRecurrence.NONE -> false
+                    TaskRecurrence.DAILY -> true
+                    TaskRecurrence.WEEKDAYS -> date.dayOfWeek != DayOfWeek.SATURDAY && date.dayOfWeek != DayOfWeek.SUNDAY
+                    TaskRecurrence.WEEKLY -> date.dayOfWeek == startDate.dayOfWeek
+                    TaskRecurrence.MONTHLY -> date.dayOfMonth == startDate.dayOfMonth
+                }
+                if (matches && existing.none { it.text.equals(rule.text, ignoreCase = true) }) {
+                    existing.add(
+                        CheckItem(
+                            text = rule.text,
+                            recurrenceCode = rule.recurrence.code
+                        )
+                    )
+                    modified = true
+                }
+            }
+        }
+
+        if (modified) {
+            saveCheckList(key, existing)
+        }
+        return existing
+    }
+
+    fun searchAll(
+        query: String,
+        undatedTasks: List<CheckItem>,
+        workTasks: List<CheckItem>,
+        homeRoutines: List<CheckItem>,
+        shoppingList: List<CheckItem>,
+        notesList: List<NoteItem>,
+        moodEntries: List<MoodEntry>,
+        medications: List<MedicationReminderItem>
+    ): List<GlobalSearchResult> {
+        val q = query.trim().lowercase()
+        if (q.length < 2) return emptyList()
+        val results = mutableListOf<GlobalSearchResult>()
+
+        // 1. Tarefas com data salvas
+        prefs.all.keys.filter { it.startsWith("daily_tasks_") }.sortedDescending().forEach { key ->
+            val dateStr = key.removePrefix("daily_tasks_")
+            val parsedDate = runCatching { LocalDate.parse(dateStr) }.getOrNull()
+            val formattedDay = parsedDate?.format(DateTimeFormatter.ofPattern("dd/MM/yyyy")) ?: dateStr
+            loadCheckList(key, emptyList()).forEach { item ->
+                if (item.text.lowercase().contains(q)) {
+                    results.add(
+                        GlobalSearchResult(
+                            categoryLabel = "Tarefa ($formattedDay)",
+                            title = item.text,
+                            subtitle = if (item.isDone) "Concluída" else "Pendente",
+                            badgeColor = RosePrimary,
+                            targetDate = parsedDate,
+                            targetSection = PlannerSection.TAREFAS
+                        )
+                    )
+                }
+            }
+        }
+
+        // 2. Tarefas sem data
+        undatedTasks.filter { it.text.lowercase().contains(q) }.forEach {
+            results.add(
+                GlobalSearchResult(
+                    categoryLabel = "Sem data",
+                    title = it.text,
+                    subtitle = "Pendência geral",
+                    badgeColor = RosePrimary,
+                    targetSection = PlannerSection.TAREFAS
+                )
+            )
+        }
+
+        // 3. Diário
+        moodEntries.filter {
+            it.title.lowercase().contains(q) || it.note.lowercase().contains(q) || it.moodLabel.lowercase().contains(q)
+        }.forEach { entry ->
+            val parsedDate = runCatching { LocalDate.parse(entry.isoDate) }.getOrNull()
+            results.add(
+                GlobalSearchResult(
+                    categoryLabel = "Diário (${entry.displayDate})",
+                    title = entry.title.ifBlank { "${entry.moodEmoji} ${entry.moodLabel}" },
+                    subtitle = entry.note.take(70),
+                    badgeColor = MoodDotViolet,
+                    targetDate = parsedDate,
+                    targetSection = PlannerSection.SENTIMENTOS
+                )
+            )
+        }
+
+        // 4. Notas
+        notesList.filter {
+            it.title.lowercase().contains(q) || it.content.lowercase().contains(q) || it.category.lowercase().contains(q)
+        }.forEach { note ->
+            results.add(
+                GlobalSearchResult(
+                    categoryLabel = "Nota • ${note.category}",
+                    title = note.title,
+                    subtitle = note.content.take(70),
+                    badgeColor = Color(0xFF9C8E86),
+                    targetSection = PlannerSection.NOTAS
+                )
+            )
+        }
+
+        // 5. Compras
+        shoppingList.filter { it.text.lowercase().contains(q) || it.tag.lowercase().contains(q) }.forEach { item ->
+            results.add(
+                GlobalSearchResult(
+                    categoryLabel = "Compras • ${item.tag}",
+                    title = item.text,
+                    subtitle = if (item.isDone) "No carrinho" else "Falta comprar",
+                    badgeColor = Color(0xFFD1889E),
+                    targetSection = PlannerSection.COMPRAS
+                )
+            )
+        }
+
+        // 6. Rotina da Casa & Trabalho
+        homeRoutines.filter { it.text.lowercase().contains(q) }.forEach {
+            results.add(
+                GlobalSearchResult(
+                    categoryLabel = "Rotina da Casa",
+                    title = it.text,
+                    subtitle = it.tag.ifBlank { "Casa" },
+                    badgeColor = GoldWarm,
+                    targetSection = PlannerSection.CASA
+                )
+            )
+        }
+        workTasks.filter { it.text.lowercase().contains(q) }.forEach {
+            results.add(
+                GlobalSearchResult(
+                    categoryLabel = "Trabalho",
+                    title = it.text,
+                    subtitle = it.tag.ifBlank { "Profissional" },
+                    badgeColor = SlateBlue,
+                    targetSection = PlannerSection.TRABALHO
+                )
+            )
+        }
+
+        // 7. Medicações
+        medications.filter { it.name.lowercase().contains(q) || it.dosageOrNote.lowercase().contains(q) }.forEach { med ->
+            results.add(
+                GlobalSearchResult(
+                    categoryLabel = "Medicação (${String.format("%02d:%02d", med.hour, med.minute)})",
+                    title = med.name,
+                    subtitle = med.dosageOrNote,
+                    badgeColor = MedTeal,
+                    targetSection = PlannerSection.LEMBRETES
+                )
+            )
+        }
+
+        return results.take(40)
     }
 
     fun rescheduleAllActiveReminders() {
@@ -876,9 +1302,7 @@ class PlannerStorage(private val context: Context) {
                 is String -> stringsObj.put(key, value)
                 is Set<*> -> {
                     val arr = JSONArray()
-                    value.forEach { item ->
-                        if (item is String) arr.put(item)
-                    }
+                    value.forEach { item -> if (item is String) arr.put(item) }
                     stringSetsObj.put(key, arr)
                 }
             }
@@ -927,9 +1351,7 @@ class PlannerStorage(private val context: Context) {
                     val key = keys.next()
                     val arr = stringSetsObj.getJSONArray(key)
                     val set = mutableSetOf<String>()
-                    for (i in 0 until arr.length()) {
-                        set.add(arr.getString(i))
-                    }
+                    for (i in 0 until arr.length()) set.add(arr.getString(i))
                     editor.putStringSet(key, set)
                 }
             }
@@ -949,9 +1371,7 @@ class PlannerStorage(private val context: Context) {
             }
 
             val saved = editor.commit()
-            if (saved) {
-                rescheduleAllActiveReminders()
-            }
+            if (saved) rescheduleAllActiveReminders()
             saved
         } catch (_: Exception) {
             false
@@ -983,6 +1403,7 @@ class PlannerStorage(private val context: Context) {
                 put("isDone", item.isDone)
                 put("tag", item.tag)
                 put("reminderTime", item.reminderTime)
+                put("recurrenceCode", item.recurrenceCode)
             }
             array.put(obj)
         }
@@ -1000,7 +1421,8 @@ class PlannerStorage(private val context: Context) {
                     text = obj.getString("text"),
                     isDone = obj.optBoolean("isDone", false),
                     tag = obj.optString("tag", ""),
-                    reminderTime = obj.optString("reminderTime", "")
+                    reminderTime = obj.optString("reminderTime", ""),
+                    recurrenceCode = obj.optString("recurrenceCode", "")
                 )
             }
         } catch (_: Exception) {
@@ -1035,9 +1457,7 @@ class PlannerStorage(private val context: Context) {
                 val obj = array.getJSONObject(i)
                 val takenJson = obj.optJSONArray("takenDates") ?: JSONArray()
                 val takenState = mutableStateListOf<String>()
-                for (t in 0 until takenJson.length()) {
-                    takenState.add(takenJson.getString(t))
-                }
+                for (t in 0 until takenJson.length()) takenState.add(takenJson.getString(t))
                 MedicationReminderItem(
                     id = obj.optLong("id", System.nanoTime() + i),
                     name = obj.getString("name"),
@@ -1157,9 +1577,7 @@ class PlannerStorage(private val context: Context) {
                 val obj = array.getJSONObject(i)
                 val datesJson = obj.optJSONArray("completedDates") ?: JSONArray()
                 val stateDates = mutableStateListOf<String>()
-                for (d in 0 until datesJson.length()) {
-                    stateDates.add(datesJson.getString(d))
-                }
+                for (d in 0 until datesJson.length()) stateDates.add(datesJson.getString(d))
                 HabitItem(
                     id = obj.optLong("id", System.nanoTime() + i),
                     name = obj.getString("name"),
@@ -1188,10 +1606,8 @@ class PlannerStorage(private val context: Context) {
                 }
                 spansArr.put(sObj)
             }
-
             val photosArr = JSONArray()
             entry.photoPaths.forEach { photosArr.put(it) }
-
             val obj = JSONObject().apply {
                 put("id", entry.id)
                 put("isoDate", entry.isoDate)
@@ -1215,7 +1631,6 @@ class PlannerStorage(private val context: Context) {
             val array = JSONArray(raw)
             List(array.length()) { i ->
                 val obj = array.getJSONObject(i)
-
                 val spansJson = obj.optJSONArray("spans") ?: JSONArray()
                 val parsedSpans = List(spansJson.length()) { sIdx ->
                     val sObj = spansJson.getJSONObject(sIdx)
@@ -1230,12 +1645,8 @@ class PlannerStorage(private val context: Context) {
                         highlightColorArgb = if (sObj.has("highlightColorArgb")) sObj.getInt("highlightColorArgb") else null
                     )
                 }
-
                 val photosJson = obj.optJSONArray("photoPaths") ?: JSONArray()
-                val parsedPhotos = List(photosJson.length()) { pIdx ->
-                    photosJson.getString(pIdx)
-                }
-
+                val parsedPhotos = List(photosJson.length()) { pIdx -> photosJson.getString(pIdx) }
                 MoodEntry(
                     id = obj.optLong("id", System.nanoTime() + i),
                     isoDate = obj.optString("isoDate", LocalDate.now().toString()),
@@ -1292,9 +1703,7 @@ class PlannerStorage(private val context: Context) {
         prefs.edit().putStringSet("menstrual_days", days).apply()
     }
 
-    fun loadPeriodDays(): Set<String> {
-        return prefs.getStringSet("menstrual_days", emptySet()) ?: emptySet()
-    }
+    fun loadPeriodDays(): Set<String> = prefs.getStringSet("menstrual_days", emptySet()) ?: emptySet()
 
     fun saveCycleDayLogs(logsMap: Map<String, CycleDayLog>) {
         val root = JSONObject()
@@ -1308,9 +1717,7 @@ class PlannerStorage(private val context: Context) {
                     put("cervicalMucus", log.cervicalMucus)
                     put("pmsSymptoms", pmsArr)
                     put("hadSex", log.hadSex)
-                    if (log.usedCondom != null) {
-                        put("usedCondom", log.usedCondom)
-                    }
+                    if (log.usedCondom != null) put("usedCondom", log.usedCondom)
                     put("notes", log.notes)
                 }
                 root.put(isoDate, obj)
@@ -1349,13 +1756,33 @@ class PlannerStorage(private val context: Context) {
 }
 
 @Composable
-fun PlannerMainScreen() {
+fun PlannerMainScreen(
+    initialSectionName: String? = null,
+    initialViewName: String? = null
+) {
     val context = LocalContext.current
     val activity = context as? FragmentActivity
     val storage = remember { PlannerStorage(context) }
 
     var showBackupDialog by remember { mutableStateOf(false) }
+    var showSearchDialog by remember { mutableStateOf(false) }
     var isBiometricEnabled by remember { mutableStateOf(storage.isBiometricLockEnabled()) }
+
+    var selectedDate by remember { mutableStateOf(LocalDate.now()) }
+    var viewMode by remember {
+        mutableStateOf(
+            when (initialViewName) {
+                "MENSAL" -> PlannerViewMode.MENSAL
+                "ANUAL" -> PlannerViewMode.ANUAL
+                else -> PlannerViewMode.DIARIO
+            }
+        )
+    }
+    var activeSection by remember {
+        mutableStateOf(
+            PlannerSection.entries.find { it.name == initialSectionName } ?: PlannerSection.TAREFAS
+        )
+    }
 
     val exportBackupLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/json")
@@ -1394,86 +1821,6 @@ fun PlannerMainScreen() {
         }
     }
 
-    if (showBackupDialog) {
-        AlertDialog(
-            onDismissRequest = { showBackupDialog = false },
-            containerColor = CardWhite,
-            icon = {
-                Box(
-                    modifier = Modifier
-                        .size(44.dp)
-                        .clip(CircleShape)
-                        .background(RoseLight),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.CloudSync,
-                        contentDescription = null,
-                        tint = RosePrimary,
-                        modifier = Modifier.size(24.dp)
-                    )
-                }
-            },
-            title = {
-                Text(
-                    text = "Backup & Restauração",
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 18.sp,
-                    color = TextDark
-                )
-            },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Text(
-                        text = "Salve seus dados, fotos do diário e registros do ciclo menstrual no Google Drive ou no aparelho antes de desinstalar o app.",
-                        fontSize = 13.sp,
-                        color = TextMuted
-                    )
-
-                    Button(
-                        onClick = {
-                            showBackupDialog = false
-                            val stamp = LocalDate.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd"))
-                            exportBackupLauncher.launch("meu_planner_backup_$stamp.json")
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(14.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = RosePrimary)
-                    ) {
-                        Icon(Icons.Rounded.CloudUpload, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("Exportar Backup (Salvar)", fontWeight = FontWeight.Bold)
-                    }
-
-                    OutlinedButton(
-                        onClick = {
-                            showBackupDialog = false
-                            importBackupLauncher.launch(arrayOf("application/json", "*/*"))
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(14.dp),
-                        border = BorderStroke(1.dp, RosePrimary)
-                    ) {
-                        Icon(
-                            Icons.Rounded.CloudDownload,
-                            contentDescription = null,
-                            tint = RosePrimary,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("Restaurar Backup (Importar)", fontWeight = FontWeight.Bold, color = RosePrimary)
-                    }
-                }
-            },
-            confirmButton = {},
-            dismissButton = {
-                TextButton(onClick = { showBackupDialog = false }) {
-                    Text("Fechar", color = TextMuted)
-                }
-            }
-        )
-    }
-
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
         onResult = {}
@@ -1485,10 +1832,6 @@ fun PlannerMainScreen() {
             notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
     }
-
-    var selectedDate by remember { mutableStateOf(LocalDate.now()) }
-    var viewMode by remember { mutableStateOf(PlannerViewMode.DIARIO) }
-    var activeSection by remember { mutableStateOf(PlannerSection.TAREFAS) }
 
     val undatedTasks = remember {
         mutableStateListOf<CheckItem>().apply {
@@ -1652,6 +1995,260 @@ fun PlannerMainScreen() {
         calculateAutomaticCycleLength(periodDays.toList())
     }
 
+    // ==================== DIALOG DE BUSCA GLOBAL ====================
+    if (showSearchDialog) {
+        var searchQuery by remember { mutableStateOf("") }
+        val results = remember(searchQuery) {
+            storage.searchAll(
+                query = searchQuery,
+                undatedTasks = undatedTasks,
+                workTasks = workTasks,
+                homeRoutines = homeRoutines,
+                shoppingList = shoppingList,
+                notesList = notesList,
+                moodEntries = moodEntries,
+                medications = medicationReminders
+            )
+        }
+
+        Dialog(onDismissRequest = { showSearchDialog = false }) {
+            Card(
+                shape = RoundedCornerShape(24.dp),
+                colors = CardDefaults.cardColors(containerColor = CardWhite),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 340.dp, max = 560.dp)
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Buscar no Meu Planner",
+                            fontSize = 17.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = TextDark
+                        )
+                        IconButton(onClick = { showSearchDialog = false }, modifier = Modifier.size(28.dp)) {
+                            Icon(Icons.Rounded.Close, contentDescription = "Fechar", tint = TextMuted)
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    OutlinedTextField(
+                        value = searchQuery,
+                        onValueChange = { searchQuery = it },
+                        placeholder = { Text("Tarefas, diário, notas, compras, remédios...", fontSize = 13.sp) },
+                        leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null, tint = RosePrimary) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedContainerColor = BgCream,
+                            unfocusedContainerColor = BgCream,
+                            focusedBorderColor = RosePrimary,
+                            unfocusedBorderColor = SandBeige
+                        )
+                    )
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    if (searchQuery.trim().length < 2) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 36.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "Digite pelo menos 2 letras para pesquisar em todo o planner.",
+                                fontSize = 13.sp,
+                                color = TextMuted,
+                                textAlign = TextAlign.Center
+                            )
+                        }
+                    } else if (results.isEmpty()) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 36.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "Nenhum resultado encontrado para \"$searchQuery\".",
+                                fontSize = 13.sp,
+                                color = TextMuted,
+                                textAlign = TextAlign.Center
+                            )
+                        }
+                    } else {
+                        LazyColumn(
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.weight(1f, fill = false)
+                        ) {
+                            items(results) { res ->
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .background(BgCream)
+                                        .clickable {
+                                            if (res.targetDate != null) {
+                                                selectedDate = res.targetDate
+                                            }
+                                            if (res.targetSection != null) {
+                                                activeSection = res.targetSection
+                                            }
+                                            viewMode = PlannerViewMode.DIARIO
+                                            showSearchDialog = false
+                                        }
+                                        .padding(12.dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .background(res.badgeColor.copy(alpha = 0.15f))
+                                            .padding(horizontal = 7.dp, vertical = 2.dp)
+                                    ) {
+                                        Text(
+                                            text = res.categoryLabel,
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = res.badgeColor
+                                        )
+                                    }
+                                    Spacer(modifier = Modifier.height(4.dp))
+                                    Text(
+                                        text = res.title,
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = TextDark
+                                    )
+                                    if (res.subtitle.isNotBlank()) {
+                                        Text(
+                                            text = res.subtitle,
+                                            fontSize = 12.sp,
+                                            color = TextMuted,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ==================== DIALOG DE BACKUP & PDF ====================
+    if (showBackupDialog) {
+        AlertDialog(
+            onDismissRequest = { showBackupDialog = false },
+            containerColor = CardWhite,
+            icon = {
+                Box(
+                    modifier = Modifier
+                        .size(44.dp)
+                        .clip(CircleShape)
+                        .background(RoseLight),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.CloudSync,
+                        contentDescription = null,
+                        tint = RosePrimary,
+                        modifier = Modifier.size(24.dp)
+                    )
+                }
+            },
+            title = {
+                Text(
+                    text = "Backup & Exportação PDF",
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 18.sp,
+                    color = TextDark
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "Exporte um relatório PDF do mês atual para imprimir/compartilhar ou salve uma cópia completa dos seus dados.",
+                        fontSize = 13.sp,
+                        color = TextMuted
+                    )
+
+                    Button(
+                        onClick = {
+                            showBackupDialog = false
+                            PlannerPdfExporter.exportAndShareMonthlyReport(
+                                context = context,
+                                yearMonth = YearMonth.from(selectedDate),
+                                storage = storage,
+                                habits = habits,
+                                moodEntries = moodEntries,
+                                periodDays = periodDays,
+                                cycleDayLogs = cycleDayLogs,
+                                autoCycleLength = autoCycleLength
+                            )
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = MoodDotViolet)
+                    ) {
+                        Icon(Icons.Rounded.PictureAsPdf, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Gerar PDF do Mês", fontWeight = FontWeight.Bold)
+                    }
+
+                    Button(
+                        onClick = {
+                            showBackupDialog = false
+                            val stamp = LocalDate.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd"))
+                            exportBackupLauncher.launch("meu_planner_backup_$stamp.json")
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = RosePrimary)
+                    ) {
+                        Icon(Icons.Rounded.CloudUpload, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Exportar Backup (JSON)", fontWeight = FontWeight.Bold)
+                    }
+
+                    OutlinedButton(
+                        onClick = {
+                            showBackupDialog = false
+                            importBackupLauncher.launch(arrayOf("application/json", "*/*"))
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(1.dp, RosePrimary)
+                    ) {
+                        Icon(
+                            Icons.Rounded.CloudDownload,
+                            contentDescription = null,
+                            tint = RosePrimary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Restaurar Backup (Importar)", fontWeight = FontWeight.Bold, color = RosePrimary)
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = { showBackupDialog = false }) {
+                    Text("Fechar", color = TextMuted)
+                }
+            }
+        )
+    }
+
     Scaffold(
         containerColor = BgCream,
         topBar = {
@@ -1663,6 +2260,7 @@ fun PlannerMainScreen() {
                     selectedDate = LocalDate.now()
                     viewMode = PlannerViewMode.DIARIO
                 },
+                onOpenSearch = { showSearchDialog = true },
                 onOpenBackup = { showBackupDialog = true },
                 isBiometricEnabled = isBiometricEnabled,
                 onToggleBiometricLock = {
@@ -1683,9 +2281,7 @@ fun PlannerMainScreen() {
                                     isBiometricEnabled = true
                                     Toast.makeText(context, "Bloqueio por biometria ativado!", Toast.LENGTH_SHORT).show()
                                 },
-                                onError = { err ->
-                                    Toast.makeText(context, err, Toast.LENGTH_SHORT).show()
-                                }
+                                onError = { err -> Toast.makeText(context, err, Toast.LENGTH_SHORT).show() }
                             )
                         }
                     } else {
@@ -1720,9 +2316,7 @@ fun PlannerMainScreen() {
                 PlannerViewMode.ANUAL -> {
                     AnnualView(
                         selectedDate = selectedDate,
-                        onYearChange = { newYear ->
-                            selectedDate = selectedDate.withYear(newYear)
-                        },
+                        onYearChange = { newYear -> selectedDate = selectedDate.withYear(newYear) },
                         onMonthSelected = { month ->
                             selectedDate = selectedDate.withMonth(month.value).withDayOfMonth(1)
                             viewMode = PlannerViewMode.MENSAL
@@ -1758,11 +2352,8 @@ fun PlannerMainScreen() {
                         cycleDayLogs = cycleDayLogs,
                         onSaveCycleDayLog = { date, updatedLog ->
                             val iso = date.toString()
-                            if (updatedLog.hasAnyDetail()) {
-                                cycleDayLogs[iso] = updatedLog
-                            } else {
-                                cycleDayLogs.remove(iso)
-                            }
+                            if (updatedLog.hasAnyDetail()) cycleDayLogs[iso] = updatedLog
+                            else cycleDayLogs.remove(iso)
                             storage.saveCycleDayLogs(cycleDayLogs.toMap())
                         },
                         autoCycleLength = autoCycleLength,
@@ -1789,9 +2380,7 @@ fun PlannerMainScreen() {
                         shoppingList = shoppingList,
                         onSaveShoppingList = { storage.saveCheckList("shopping_list", shoppingList) },
                         shoppingCategories = shoppingCategories,
-                        onSaveShoppingCategories = {
-                            storage.saveStringList("shopping_categories", shoppingCategories)
-                        },
+                        onSaveShoppingCategories = { storage.saveStringList("shopping_categories", shoppingCategories) },
                         habits = habits,
                         onSaveHabits = { storage.saveHabits(habits) },
                         moodEntries = moodEntries,
@@ -1799,9 +2388,7 @@ fun PlannerMainScreen() {
                         notesList = notesList,
                         onSaveNotes = { storage.saveNotes(notesList) },
                         noteCategories = noteCategories,
-                        onSaveNoteCategories = {
-                            storage.saveStringList("note_categories", noteCategories)
-                        }
+                        onSaveNoteCategories = { storage.saveStringList("note_categories", noteCategories) }
                     )
                 }
             }
@@ -1815,6 +2402,7 @@ fun PlannerHeader(
     viewMode: PlannerViewMode,
     onViewModeChange: (PlannerViewMode) -> Unit,
     onGoToToday: () -> Unit,
+    onOpenSearch: () -> Unit,
     onOpenBackup: () -> Unit,
     isBiometricEnabled: Boolean,
     onToggleBiometricLock: () -> Unit
@@ -1833,7 +2421,7 @@ fun PlannerHeader(
             modifier = Modifier
                 .fillMaxWidth()
                 .statusBarsPadding()
-                .padding(horizontal = 20.dp, vertical = 14.dp)
+                .padding(horizontal = 18.dp, vertical = 14.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -1854,7 +2442,7 @@ fun PlannerHeader(
                         } else {
                             "$monthName ${selectedDate.year}"
                         },
-                        fontSize = 20.sp,
+                        fontSize = 19.sp,
                         fontWeight = FontWeight.Bold,
                         color = TextDark,
                         maxLines = 1,
@@ -1863,23 +2451,20 @@ fun PlannerHeader(
                 }
 
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     if (!isToday || viewMode != PlannerViewMode.DIARIO) {
-                        OutlinedButton(
-                            onClick = onGoToToday,
-                            shape = RoundedCornerShape(14.dp),
-                            border = BorderStroke(1.dp, TodayAmber),
-                            contentPadding = PaddingValues(horizontal = 9.dp, vertical = 6.dp)
+                        Box(
+                            modifier = Modifier
+                                .height(34.dp)
+                                .clip(RoundedCornerShape(11.dp))
+                                .background(TodaySoftBg)
+                                .border(1.dp, TodayAmber, RoundedCornerShape(11.dp))
+                                .clickable { onGoToToday() }
+                                .padding(horizontal = 8.dp),
+                            contentAlignment = Alignment.Center
                         ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Today,
-                                contentDescription = "Voltar para Hoje",
-                                tint = TodayAmber,
-                                modifier = Modifier.size(15.dp)
-                            )
-                            Spacer(modifier = Modifier.width(3.dp))
                             Text(
                                 text = "Hoje",
                                 fontSize = 11.sp,
@@ -1889,39 +2474,59 @@ fun PlannerHeader(
                         }
                     }
 
+                    // Lupa de Busca Global
                     Box(
                         modifier = Modifier
-                            .size(36.dp)
-                            .clip(RoundedCornerShape(12.dp))
+                            .size(34.dp)
+                            .clip(RoundedCornerShape(11.dp))
+                            .background(BgCream)
+                            .border(1.dp, SandBeige, RoundedCornerShape(11.dp))
+                            .clickable { onOpenSearch() },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Search,
+                            contentDescription = "Buscar",
+                            tint = TextDark,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+
+                    // Cadeado Biométrico
+                    Box(
+                        modifier = Modifier
+                            .size(34.dp)
+                            .clip(RoundedCornerShape(11.dp))
                             .background(if (isBiometricEnabled) RoseLight else BgCream)
                             .border(
                                 1.dp,
                                 if (isBiometricEnabled) RosePrimary else SandBeige,
-                                RoundedCornerShape(12.dp)
+                                RoundedCornerShape(11.dp)
                             )
                             .clickable { onToggleBiometricLock() },
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
                             imageVector = if (isBiometricEnabled) Icons.Rounded.Lock else Icons.Rounded.LockOpen,
-                            contentDescription = if (isBiometricEnabled) "Bloqueio ativado" else "Ativar bloqueio",
+                            contentDescription = "Bloqueio",
                             tint = if (isBiometricEnabled) RosePrimary else TextMuted,
-                            modifier = Modifier.size(18.dp)
+                            modifier = Modifier.size(17.dp)
                         )
                     }
 
+                    // Backup & PDF
                     Box(
                         modifier = Modifier
-                            .size(36.dp)
-                            .clip(RoundedCornerShape(12.dp))
+                            .size(34.dp)
+                            .clip(RoundedCornerShape(11.dp))
                             .background(BgCream)
-                            .border(1.dp, SandBeige, RoundedCornerShape(12.dp))
+                            .border(1.dp, SandBeige, RoundedCornerShape(11.dp))
                             .clickable { onOpenBackup() },
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.CloudSync,
-                            contentDescription = "Backup e Restauração",
+                            contentDescription = "Backup e PDF",
                             tint = RosePrimary,
                             modifier = Modifier.size(18.dp)
                         )
@@ -2131,10 +2736,7 @@ fun AnnualView(
                                         colors = CardDefaults.cardColors(
                                             containerColor = if (isCurrentMonth) TodaySoftBg else BgCream
                                         ),
-                                        border = BorderStroke(
-                                            1.dp,
-                                            if (isCurrentMonth) TodayAmber else SandBeige
-                                        )
+                                        border = BorderStroke(1.dp, if (isCurrentMonth) TodayAmber else SandBeige)
                                     ) {
                                         Column(
                                             modifier = Modifier
@@ -2186,7 +2788,6 @@ fun AnnualView(
             }
         }
 
-        // Saúde & Ciclos no Ano
         item {
             Card(
                 shape = RoundedCornerShape(20.dp),
@@ -2202,12 +2803,7 @@ fun AnnualView(
                                 .background(PeriodSoftBg),
                             contentAlignment = Alignment.Center
                         ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Favorite,
-                                contentDescription = null,
-                                tint = PeriodCoral,
-                                modifier = Modifier.size(18.dp)
-                            )
+                            Icon(Icons.Rounded.Favorite, contentDescription = null, tint = PeriodCoral, modifier = Modifier.size(18.dp))
                         }
                         Spacer(modifier = Modifier.width(10.dp))
                         Column {
@@ -2261,7 +2857,6 @@ fun AnnualView(
             }
         }
 
-        // Metas Anuais por Área da Vida
         item {
             Card(
                 shape = RoundedCornerShape(20.dp),
@@ -2414,7 +3009,6 @@ fun AnnualView(
             }
         }
 
-        // Memórias & Destaques dos 12 Meses
         item {
             Card(
                 shape = RoundedCornerShape(20.dp),
@@ -2589,12 +3183,7 @@ fun CycleDayDetailDialog(
                                 .background(PeriodSoftBg),
                             contentAlignment = Alignment.Center
                         ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Favorite,
-                                contentDescription = null,
-                                tint = PeriodCoral,
-                                modifier = Modifier.size(18.dp)
-                            )
+                            Icon(Icons.Rounded.Favorite, contentDescription = null, tint = PeriodCoral, modifier = Modifier.size(18.dp))
                         }
                         Spacer(modifier = Modifier.width(10.dp))
                         Column {
@@ -2628,7 +3217,6 @@ fun CycleDayDetailDialog(
                         .padding(vertical = 10.dp),
                     verticalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
-                    // 1. Menstruação e Fluxo
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -2642,12 +3230,7 @@ fun CycleDayDetailDialog(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
-                                Icon(
-                                    imageVector = Icons.Rounded.WaterDrop,
-                                    contentDescription = null,
-                                    tint = PeriodCoral,
-                                    modifier = Modifier.size(18.dp)
-                                )
+                                Icon(Icons.Rounded.WaterDrop, contentDescription = null, tint = PeriodCoral, modifier = Modifier.size(18.dp))
                                 Spacer(modifier = Modifier.width(6.dp))
                                 Text(
                                     text = "Menstruação neste dia",
@@ -2660,11 +3243,8 @@ fun CycleDayDetailDialog(
                                 checked = periodChecked,
                                 onCheckedChange = { checked ->
                                     periodChecked = checked
-                                    if (checked && flowIntensity.isEmpty()) {
-                                        flowIntensity = "Moderado"
-                                    } else if (!checked) {
-                                        flowIntensity = ""
-                                    }
+                                    if (checked && flowIntensity.isEmpty()) flowIntensity = "Moderado"
+                                    else if (!checked) flowIntensity = ""
                                 },
                                 colors = SwitchDefaults.colors(
                                     checkedThumbColor = Color.White,
@@ -2694,11 +3274,7 @@ fun CycleDayDetailDialog(
                                         modifier = Modifier
                                             .clip(RoundedCornerShape(10.dp))
                                             .background(if (selected) PeriodCoral else CardWhite)
-                                            .border(
-                                                1.dp,
-                                                if (selected) PeriodCoral else SandBeige,
-                                                RoundedCornerShape(10.dp)
-                                            )
+                                            .border(1.dp, if (selected) PeriodCoral else SandBeige, RoundedCornerShape(10.dp))
                                             .clickable { flowIntensity = option }
                                             .padding(horizontal = 10.dp, vertical = 6.dp)
                                     ) {
@@ -2714,7 +3290,6 @@ fun CycleDayDetailDialog(
                         }
                     }
 
-                    // 2. Relação Sexual & Uso de Camisinha
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -2765,11 +3340,7 @@ fun CycleDayDetailDialog(
                                         .weight(1f)
                                         .clip(RoundedCornerShape(12.dp))
                                         .background(if (usedCondom) FertileSage else CardWhite)
-                                        .border(
-                                            1.dp,
-                                            if (usedCondom) FertileSage else SandBeige,
-                                            RoundedCornerShape(12.dp)
-                                        )
+                                        .border(1.dp, if (usedCondom) FertileSage else SandBeige, RoundedCornerShape(12.dp))
                                         .clickable { usedCondom = true }
                                         .padding(vertical = 8.dp, horizontal = 8.dp),
                                     contentAlignment = Alignment.Center
@@ -2787,11 +3358,7 @@ fun CycleDayDetailDialog(
                                         .weight(1f)
                                         .clip(RoundedCornerShape(12.dp))
                                         .background(if (!usedCondom) PeriodCoral else CardWhite)
-                                        .border(
-                                            1.dp,
-                                            if (!usedCondom) PeriodCoral else SandBeige,
-                                            RoundedCornerShape(12.dp)
-                                        )
+                                        .border(1.dp, if (!usedCondom) PeriodCoral else SandBeige, RoundedCornerShape(12.dp))
                                         .clickable { usedCondom = false }
                                         .padding(vertical = 8.dp, horizontal = 8.dp),
                                     contentAlignment = Alignment.Center
@@ -2807,7 +3374,6 @@ fun CycleDayDetailDialog(
                         }
                     }
 
-                    // 3. Muco Cervical
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -2838,14 +3404,8 @@ fun CycleDayDetailDialog(
                                     modifier = Modifier
                                         .clip(RoundedCornerShape(12.dp))
                                         .background(if (selected) FertileSage else CardWhite)
-                                        .border(
-                                            1.dp,
-                                            if (selected) FertileSage else SandBeige,
-                                            RoundedCornerShape(12.dp)
-                                        )
-                                        .clickable {
-                                            cervicalMucus = if (selected) "" else label
-                                        }
+                                        .border(1.dp, if (selected) FertileSage else SandBeige, RoundedCornerShape(12.dp))
+                                        .clickable { cervicalMucus = if (selected) "" else label }
                                         .padding(horizontal = 10.dp, vertical = 7.dp),
                                     horizontalAlignment = Alignment.CenterHorizontally
                                 ) {
@@ -2862,7 +3422,6 @@ fun CycleDayDetailDialog(
                         }
                     }
 
-                    // 4. Sintomas de TPM
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -2896,11 +3455,7 @@ fun CycleDayDetailDialog(
                                             .weight(1f)
                                             .clip(RoundedCornerShape(10.dp))
                                             .background(if (isSelected) MoodDotViolet else CardWhite)
-                                            .border(
-                                                1.dp,
-                                                if (isSelected) MoodDotViolet else SandBeige,
-                                                RoundedCornerShape(10.dp)
-                                            )
+                                            .border(1.dp, if (isSelected) MoodDotViolet else SandBeige, RoundedCornerShape(10.dp))
                                             .clickable {
                                                 if (isSelected) selectedPms.remove(symptom)
                                                 else selectedPms.add(symptom)
@@ -2922,7 +3477,6 @@ fun CycleDayDetailDialog(
                         }
                     }
 
-                    // 5. Observações livres do dia
                     OutlinedTextField(
                         value = cycleNotes,
                         onValueChange = { cycleNotes = it },
@@ -2947,10 +3501,7 @@ fun CycleDayDetailDialog(
                 ) {
                     OutlinedButton(
                         onClick = {
-                            onSave(
-                                false,
-                                CycleDayLog(isoDate = date.toString())
-                            )
+                            onSave(false, CycleDayLog(isoDate = date.toString()))
                             onDismiss()
                         },
                         modifier = Modifier.weight(1f),
@@ -3033,12 +3584,7 @@ fun MonthlyView(
     val monthlyGoalsKey = "monthly_goals_$monthPrefix"
     val monthlyGoals = remember(monthPrefix) {
         mutableStateListOf<CheckItem>().apply {
-            addAll(
-                storage.loadCheckList(
-                    monthlyGoalsKey,
-                    listOf(CheckItem(text = "Revisar organização geral do mês"))
-                )
-            )
+            addAll(storage.loadCheckList(monthlyGoalsKey, listOf(CheckItem(text = "Revisar organização geral do mês"))))
         }
     }
     var newMonthlyGoal by remember { mutableStateOf("") }
@@ -3129,7 +3675,6 @@ fun MonthlyView(
             }
         }
 
-        // 1. Calendário mensal
         item {
             Card(
                 shape = RoundedCornerShape(22.dp),
@@ -3208,11 +3753,8 @@ fun MonthlyView(
                                                 shape = CircleShape
                                             )
                                             .clickable {
-                                                if (menstrualEditMode) {
-                                                    cycleDetailDialogDate = cellDate
-                                                } else {
-                                                    onDateSelected(cellDate)
-                                                }
+                                                if (menstrualEditMode) cycleDetailDialogDate = cellDate
+                                                else onDateSelected(cellDate)
                                             },
                                         contentAlignment = Alignment.Center
                                     ) {
@@ -3236,47 +3778,16 @@ fun MonthlyView(
                                                     modifier = Modifier
                                                         .padding(top = 1.dp)
                                                         .clip(CircleShape)
-                                                        .background(
-                                                            if (isPeriod) Color.White.copy(alpha = 0.95f)
-                                                            else Color.Transparent
-                                                        )
+                                                        .background(if (isPeriod) Color.White.copy(alpha = 0.95f) else Color.Transparent)
                                                         .padding(
                                                             horizontal = if (isPeriod) 3.dp else 0.dp,
                                                             vertical = if (isPeriod) 1.dp else 0.dp
                                                         )
                                                 ) {
-                                                    if (hasCycleLog) {
-                                                        Box(
-                                                            modifier = Modifier
-                                                                .size(5.dp)
-                                                                .clip(CircleShape)
-                                                                .background(CycleLogPink)
-                                                        )
-                                                    }
-                                                    if (hasTasks) {
-                                                        Box(
-                                                            modifier = Modifier
-                                                                .size(5.dp)
-                                                                .clip(CircleShape)
-                                                                .background(TaskDotBlue)
-                                                        )
-                                                    }
-                                                    if (hasHabit) {
-                                                        Box(
-                                                            modifier = Modifier
-                                                                .size(5.dp)
-                                                                .clip(CircleShape)
-                                                                .background(HabitDotGreen)
-                                                        )
-                                                    }
-                                                    if (hasMood) {
-                                                        Box(
-                                                            modifier = Modifier
-                                                                .size(5.dp)
-                                                                .clip(CircleShape)
-                                                                .background(MoodDotViolet)
-                                                        )
-                                                    }
+                                                    if (hasCycleLog) Box(modifier = Modifier.size(5.dp).clip(CircleShape).background(CycleLogPink))
+                                                    if (hasTasks) Box(modifier = Modifier.size(5.dp).clip(CircleShape).background(TaskDotBlue))
+                                                    if (hasHabit) Box(modifier = Modifier.size(5.dp).clip(CircleShape).background(HabitDotGreen))
+                                                    if (hasMood) Box(modifier = Modifier.size(5.dp).clip(CircleShape).background(MoodDotViolet))
                                                 }
                                             }
                                         }
@@ -3317,7 +3828,7 @@ fun MonthlyView(
             }
         }
 
-        // 2. Calendário Menstrual & Sintomas / Muco / Relação
+        // 2. Calendário Menstrual & Sintomas
         item {
             Card(
                 shape = RoundedCornerShape(20.dp),
@@ -3336,12 +3847,7 @@ fun MonthlyView(
                                 .background(PeriodSoftBg),
                             contentAlignment = Alignment.Center
                         ) {
-                            Icon(
-                                imageVector = Icons.Rounded.WaterDrop,
-                                contentDescription = "Ciclo Menstrual",
-                                tint = PeriodCoral,
-                                modifier = Modifier.size(20.dp)
-                            )
+                            Icon(Icons.Rounded.WaterDrop, contentDescription = "Ciclo Menstrual", tint = PeriodCoral, modifier = Modifier.size(20.dp))
                         }
                         Spacer(modifier = Modifier.width(10.dp))
                         Column(modifier = Modifier.weight(1f)) {
@@ -3394,11 +3900,7 @@ fun MonthlyView(
 
                         OutlinedButton(
                             onClick = {
-                                val target = if (YearMonth.from(selectedDate) == yearMonth) {
-                                    selectedDate
-                                } else {
-                                    LocalDate.now()
-                                }
+                                val target = if (YearMonth.from(selectedDate) == yearMonth) selectedDate else LocalDate.now()
                                 cycleDetailDialogDate = target
                             },
                             modifier = Modifier.weight(0.9f),
@@ -3480,11 +3982,7 @@ fun MonthlyView(
                                         .fillMaxWidth()
                                         .clip(RoundedCornerShape(14.dp))
                                         .background(BgCream)
-                                        .clickable {
-                                            if (parsedDate != null) {
-                                                cycleDetailDialogDate = parsedDate
-                                            }
-                                        }
+                                        .clickable { if (parsedDate != null) cycleDetailDialogDate = parsedDate }
                                         .padding(10.dp),
                                     verticalArrangement = Arrangement.spacedBy(5.dp)
                                 ) {
@@ -3499,12 +3997,7 @@ fun MonthlyView(
                                             fontWeight = FontWeight.Bold,
                                             color = PeriodCoral
                                         )
-                                        Icon(
-                                            imageVector = Icons.Rounded.Edit,
-                                            contentDescription = "Editar dia",
-                                            tint = TextMuted,
-                                            modifier = Modifier.size(14.dp)
-                                        )
+                                        Icon(Icons.Rounded.Edit, contentDescription = "Editar dia", tint = TextMuted, modifier = Modifier.size(14.dp))
                                     }
 
                                     Row(
@@ -3514,11 +4007,7 @@ fun MonthlyView(
                                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                                     ) {
                                         if (log.flowIntensity.isNotEmpty()) {
-                                            CycleBadgeChip(
-                                                text = "🩸 Fluxo: ${log.flowIntensity}",
-                                                bg = PeriodSoftBg,
-                                                fg = PeriodCoral
-                                            )
+                                            CycleBadgeChip(text = "🩸 Fluxo: ${log.flowIntensity}", bg = PeriodSoftBg, fg = PeriodCoral)
                                         }
                                         if (log.hadSex) {
                                             val condomLabel = when (log.usedCondom) {
@@ -3526,18 +4015,10 @@ fun MonthlyView(
                                                 false -> "❤️ Relação • ⚠️ Sem camisinha"
                                                 null -> "❤️ Relação"
                                             }
-                                            CycleBadgeChip(
-                                                text = condomLabel,
-                                                bg = RoseLight,
-                                                fg = CycleLogPink
-                                            )
+                                            CycleBadgeChip(text = condomLabel, bg = RoseLight, fg = CycleLogPink)
                                         }
                                         if (log.cervicalMucus.isNotEmpty()) {
-                                            CycleBadgeChip(
-                                                text = "💧 Muco: ${log.cervicalMucus}",
-                                                bg = FertileSoftBg,
-                                                fg = FertileSage
-                                            )
+                                            CycleBadgeChip(text = "💧 Muco: ${log.cervicalMucus}", bg = FertileSoftBg, fg = FertileSage)
                                         }
                                     }
 
@@ -3551,11 +4032,7 @@ fun MonthlyView(
                                     }
 
                                     if (log.notes.isNotEmpty()) {
-                                        Text(
-                                            text = log.notes,
-                                            fontSize = 11.sp,
-                                            color = TextDark
-                                        )
+                                        Text(text = log.notes, fontSize = 11.sp, color = TextDark)
                                     }
                                 }
                             }
@@ -3974,7 +4451,7 @@ fun LegendDot(color: Color, borderColor: Color = color, label: String) {
     }
 }
 
-// ==================== VISÃO DIÁRIA COM DESLIZE HORIZONTAL + ROLAGEM UNIFICADA ====================
+// ==================== VISÃO DIÁRIA COM DESLIZE HORIZONTAL ====================
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun DailyViewWithPager(
@@ -4045,12 +4522,13 @@ fun DailyViewWithPager(
                 } else {
                     emptyList()
                 }
-                addAll(storage.loadCheckList(dailyTasksKey, defaultToday))
+                addAll(storage.getTasksForDateWithRecurrence(pageDate, defaultToday))
             }
         }
 
         SingleDayUnifiedScrollPage(
             pageDate = pageDate,
+            storage = storage,
             onPrevDay = {
                 coroutineScope.launch {
                     pagerState.animateScrollToPage((page - 1).coerceAtLeast(0))
@@ -4094,6 +4572,7 @@ fun DailyViewWithPager(
 @Composable
 fun SingleDayUnifiedScrollPage(
     pageDate: LocalDate,
+    storage: PlannerStorage,
     onPrevDay: () -> Unit,
     onNextDay: () -> Unit,
     onGoToToday: () -> Unit,
@@ -4130,6 +4609,7 @@ fun SingleDayUnifiedScrollPage(
     val isToday = pageDate == LocalDate.now()
 
     var simpleInputText by remember(activeSection, pageDate) { mutableStateOf("") }
+    var selectedTaskRecurrence by remember { mutableStateOf(TaskRecurrence.NONE) }
     var undatedInputText by remember { mutableStateOf("") }
     var isUndatedExpanded by remember { mutableStateOf(true) }
 
@@ -4403,14 +4883,20 @@ fun SingleDayUnifiedScrollPage(
             PlannerSection.TAREFAS -> {
                 dailyTasksWithRemindersItems(
                     context = context,
+                    storage = storage,
                     pageDate = pageDate,
                     placeholder = "Nova tarefa para ${pageDate.format(DateTimeFormatter.ofPattern("dd/MM"))}...",
                     accentColor = RosePrimary,
                     inputText = simpleInputText,
                     onInputChange = { simpleInputText = it },
+                    selectedRecurrence = selectedTaskRecurrence,
+                    onSelectRecurrence = { selectedTaskRecurrence = it },
                     items = dailyTasks,
                     onListChanged = onSaveDailyTasks,
-                    onClearInput = { simpleInputText = "" }
+                    onClearInput = {
+                        simpleInputText = ""
+                        selectedTaskRecurrence = TaskRecurrence.NONE
+                    }
                 )
 
                 undatedTasksBlockItem(
@@ -4611,12 +5097,8 @@ fun SingleDayUnifiedScrollPage(
                         PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
                     )
                 },
-                onRemovePhoto = { fileName ->
-                    diaryPhotos = diaryPhotos - fileName
-                },
-                onPreviewPhoto = { fileName ->
-                    previewPhotoFile = fileName
-                },
+                onRemovePhoto = { fileName -> diaryPhotos = diaryPhotos - fileName },
+                onPreviewPhoto = { fileName -> previewPhotoFile = fileName },
                 cardBgColor = diaryCardColor,
                 onSelectCardBgColor = { diaryCardColor = it },
                 isEditingExisting = editingEntryId != null,
@@ -4709,12 +5191,8 @@ fun SingleDayUnifiedScrollPage(
                     if (shoppingCategories.size > 1) {
                         shoppingCategories.remove(catToRemove)
                         onSaveShoppingCategories()
-                        if (selectedShoppingCat == catToRemove) {
-                            selectedShoppingCat = shoppingCategories.first()
-                        }
-                        if (filterShoppingCat == catToRemove) {
-                            filterShoppingCat = "Todas"
-                        }
+                        if (selectedShoppingCat == catToRemove) selectedShoppingCat = shoppingCategories.first()
+                        if (filterShoppingCat == catToRemove) filterShoppingCat = "Todas"
                     }
                 },
                 items = shoppingList,
@@ -4740,12 +5218,8 @@ fun SingleDayUnifiedScrollPage(
                     if (noteCategories.size > 1) {
                         noteCategories.remove(catToRemove)
                         onSaveNoteCategories()
-                        if (selectedNoteCat == catToRemove) {
-                            selectedNoteCat = noteCategories.first()
-                        }
-                        if (filterNoteCat == catToRemove) {
-                            filterNoteCat = "Todas"
-                        }
+                        if (selectedNoteCat == catToRemove) selectedNoteCat = noteCategories.first()
+                        if (filterNoteCat == catToRemove) filterNoteCat = "Todas"
                     }
                 },
                 notes = notesList,
@@ -4795,7 +5269,7 @@ fun SingleDayUnifiedScrollPage(
     }
 }
 
-// ==================== DIÁRIO COMPLETO COM TEXTO RICO, CORES E FOTOS ====================
+// ==================== DIÁRIO COMPLETO ====================
 fun LazyListScope.richDiaryItems(
     context: Context,
     selectedDate: LocalDate,
@@ -4910,11 +5384,7 @@ fun LazyListScope.richDiaryItems(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(14.dp))
                                 .background(if (isSelected) MoodDotViolet.copy(alpha = 0.14f) else BgCream)
-                                .border(
-                                    1.dp,
-                                    if (isSelected) MoodDotViolet else Color.Transparent,
-                                    RoundedCornerShape(14.dp)
-                                )
+                                .border(1.dp, if (isSelected) MoodDotViolet else Color.Transparent, RoundedCornerShape(14.dp))
                                 .clickable { onSelectMood(mood) }
                                 .padding(horizontal = 11.dp, vertical = 7.dp),
                             horizontalAlignment = Alignment.CenterHorizontally
@@ -4960,37 +5430,12 @@ fun LazyListScope.richDiaryItems(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        FormatToggleChip(
-                            label = "N",
-                            isActive = activeBold,
-                            fontWeight = FontWeight.Bold,
-                            onClick = onToggleBold
-                        )
-                        FormatToggleChip(
-                            label = "I",
-                            isActive = activeItalic,
-                            fontStyle = FontStyle.Italic,
-                            onClick = onToggleItalic
-                        )
-                        FormatToggleChip(
-                            label = "S",
-                            isActive = activeUnderline,
-                            decoration = TextDecoration.Underline,
-                            onClick = onToggleUnderline
-                        )
-                        FormatToggleChip(
-                            label = "R",
-                            isActive = activeStrike,
-                            decoration = TextDecoration.LineThrough,
-                            onClick = onToggleStrike
-                        )
+                        FormatToggleChip("N", activeBold, FontWeight.Bold, onClick = onToggleBold)
+                        FormatToggleChip("I", activeItalic, fontStyle = FontStyle.Italic, onClick = onToggleItalic)
+                        FormatToggleChip("S", activeUnderline, decoration = TextDecoration.Underline, onClick = onToggleUnderline)
+                        FormatToggleChip("R", activeStrike, decoration = TextDecoration.LineThrough, onClick = onToggleStrike)
 
-                        Box(
-                            modifier = Modifier
-                                .width(1.dp)
-                                .height(22.dp)
-                                .background(SandBeige)
-                        )
+                        Box(modifier = Modifier.width(1.dp).height(22.dp).background(SandBeige))
 
                         textColorPalette.forEach { (colorVal, displayColor) ->
                             val isSelected = activeTextColor == colorVal
@@ -4999,20 +5444,11 @@ fun LazyListScope.richDiaryItems(
                                     .size(26.dp)
                                     .clip(CircleShape)
                                     .background(displayColor)
-                                    .border(
-                                        width = if (isSelected) 2.5.dp else 1.dp,
-                                        color = if (isSelected) MoodDotViolet else Color.White,
-                                        shape = CircleShape
-                                    )
+                                    .border(if (isSelected) 2.5.dp else 1.dp, if (isSelected) MoodDotViolet else Color.White, CircleShape)
                                     .clickable { onPickTextColor(colorVal) },
                                 contentAlignment = Alignment.Center
                             ) {
-                                Text(
-                                    text = "A",
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = Color.White
-                                )
+                                Text("A", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Color.White)
                             }
                         }
                     }
@@ -5024,12 +5460,7 @@ fun LazyListScope.richDiaryItems(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(
-                            text = "Realce:",
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = TextMuted
-                        )
+                        Text("Realce:", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = TextMuted)
                         highlightPalette.forEach { (hlVal, displayColor) ->
                             val isSelected = activeHighlightColor == hlVal
                             Box(
@@ -5037,27 +5468,16 @@ fun LazyListScope.richDiaryItems(
                                     .size(24.dp)
                                     .clip(RoundedCornerShape(6.dp))
                                     .background(if (hlVal == null) CardWhite else displayColor)
-                                    .border(
-                                        width = if (isSelected) 2.dp else 1.dp,
-                                        color = if (isSelected) MoodDotViolet else SandBeige,
-                                        shape = RoundedCornerShape(6.dp)
-                                    )
+                                    .border(if (isSelected) 2.dp else 1.dp, if (isSelected) MoodDotViolet else SandBeige, RoundedCornerShape(6.dp))
                                     .clickable { onPickHighlightColor(hlVal) },
                                 contentAlignment = Alignment.Center
                             ) {
                                 if (hlVal == null) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.FormatColorReset,
-                                        contentDescription = "Sem realce",
-                                        tint = TextMuted,
-                                        modifier = Modifier.size(14.dp)
-                                    )
+                                    Icon(Icons.Rounded.FormatColorReset, contentDescription = "Sem realce", tint = TextMuted, modifier = Modifier.size(14.dp))
                                 }
                             }
                         }
-
                         Spacer(modifier = Modifier.width(6.dp))
-
                         TextButton(
                             onClick = onClearFormatting,
                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
@@ -5126,12 +5546,7 @@ fun LazyListScope.richDiaryItems(
                                         .clickable { onRemovePhoto(fileName) },
                                     contentAlignment = Alignment.Center
                                 ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Close,
-                                        contentDescription = "Remover foto",
-                                        tint = Color.White,
-                                        modifier = Modifier.size(13.dp)
-                                    )
+                                    Icon(Icons.Rounded.Close, contentDescription = "Remover foto", tint = Color.White, modifier = Modifier.size(13.dp))
                                 }
                             }
                         }
@@ -5155,19 +5570,9 @@ fun LazyListScope.richDiaryItems(
                             border = BorderStroke(1.dp, MoodDotViolet),
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
                         ) {
-                            Icon(
-                                imageVector = Icons.Rounded.AddPhotoAlternate,
-                                contentDescription = "Adicionar fotos",
-                                tint = MoodDotViolet,
-                                modifier = Modifier.size(18.dp)
-                            )
+                            Icon(Icons.Rounded.AddPhotoAlternate, contentDescription = "Adicionar fotos", tint = MoodDotViolet, modifier = Modifier.size(18.dp))
                             Spacer(modifier = Modifier.width(5.dp))
-                            Text(
-                                text = "Fotos",
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = MoodDotViolet
-                            )
+                            Text("Fotos", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = MoodDotViolet)
                         }
 
                         pagePaperColors.forEach { paperColor ->
@@ -5177,11 +5582,7 @@ fun LazyListScope.richDiaryItems(
                                     .size(22.dp)
                                     .clip(CircleShape)
                                     .background(paperColor)
-                                    .border(
-                                        width = if (isSelected) 2.dp else 1.dp,
-                                        color = if (isSelected) MoodDotViolet else SandBeige,
-                                        shape = CircleShape
-                                    )
+                                    .border(if (isSelected) 2.dp else 1.dp, if (isSelected) MoodDotViolet else SandBeige, CircleShape)
                                     .clickable { onSelectCardBgColor(paperColor) }
                             )
                         }
@@ -5299,12 +5700,7 @@ fun LazyListScope.richDiaryItems(
                         onClick = { onStartEditingEntry(entry) },
                         modifier = Modifier.size(28.dp)
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Edit,
-                            contentDescription = "Editar página",
-                            tint = MoodDotViolet,
-                            modifier = Modifier.size(16.dp)
-                        )
+                        Icon(Icons.Rounded.Edit, contentDescription = "Editar página", tint = MoodDotViolet, modifier = Modifier.size(16.dp))
                     }
 
                     IconButton(
@@ -5315,23 +5711,13 @@ fun LazyListScope.richDiaryItems(
                         },
                         modifier = Modifier.size(28.dp)
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Close,
-                            contentDescription = "Excluir página",
-                            tint = TextMuted,
-                            modifier = Modifier.size(16.dp)
-                        )
+                        Icon(Icons.Rounded.Close, contentDescription = "Excluir página", tint = TextMuted, modifier = Modifier.size(16.dp))
                     }
                 }
 
                 if (entry.note.isNotEmpty()) {
                     Spacer(modifier = Modifier.height(8.dp))
-                    Text(
-                        text = styledBody,
-                        fontSize = 14.sp,
-                        lineHeight = 20.sp,
-                        color = TextDark
-                    )
+                    Text(text = styledBody, fontSize = 14.sp, lineHeight = 20.sp, color = TextDark)
                 }
 
                 if (entry.photoPaths.isNotEmpty()) {
@@ -5393,58 +5779,127 @@ fun FormatToggleChip(
     }
 }
 
-// ==================== TAREFAS DO DIA COM SININHO DE LEMBRETE ====================
+// ==================== TAREFAS DO DIA COM RECORRÊNCIA + SININHO DE LEMBRETE ====================
 fun LazyListScope.dailyTasksWithRemindersItems(
     context: Context,
+    storage: PlannerStorage,
     pageDate: LocalDate,
     placeholder: String,
     accentColor: Color,
     inputText: String,
     onInputChange: (String) -> Unit,
+    selectedRecurrence: TaskRecurrence,
+    onSelectRecurrence: (TaskRecurrence) -> Unit,
     items: MutableList<CheckItem>,
     onListChanged: () -> Unit,
     onClearInput: () -> Unit
 ) {
-    item(key = "daily_task_input") {
-        Row(
+    item(key = "daily_task_input_card") {
+        Card(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 16.dp),
-            verticalAlignment = Alignment.CenterVertically
+            shape = RoundedCornerShape(18.dp),
+            colors = CardDefaults.cardColors(containerColor = CardWhite),
+            border = BorderStroke(1.dp, SandBeige)
         ) {
-            OutlinedTextField(
-                value = inputText,
-                onValueChange = onInputChange,
-                placeholder = { Text(placeholder, fontSize = 13.sp, color = TextMuted) },
-                modifier = Modifier.weight(1f),
-                singleLine = true,
-                shape = RoundedCornerShape(16.dp),
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedContainerColor = CardWhite,
-                    unfocusedContainerColor = CardWhite,
-                    focusedBorderColor = accentColor,
-                    unfocusedBorderColor = SandBeige
-                )
-            )
-            Spacer(modifier = Modifier.width(8.dp))
-            FilledIconButton(
-                onClick = {
-                    if (inputText.isNotBlank()) {
-                        items.add(0, CheckItem(text = inputText.trim()))
-                        onClearInput()
-                        onListChanged()
+            Column(modifier = Modifier.padding(12.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedTextField(
+                        value = inputText,
+                        onValueChange = onInputChange,
+                        placeholder = { Text(placeholder, fontSize = 13.sp, color = TextMuted) },
+                        modifier = Modifier.weight(1f),
+                        singleLine = true,
+                        shape = RoundedCornerShape(14.dp),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedContainerColor = BgCream,
+                            unfocusedContainerColor = BgCream,
+                            focusedBorderColor = accentColor,
+                            unfocusedBorderColor = SandBeige
+                        )
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    FilledIconButton(
+                        onClick = {
+                            if (inputText.isNotBlank()) {
+                                val cleanText = inputText.trim()
+                                items.add(
+                                    0,
+                                    CheckItem(
+                                        text = cleanText,
+                                        recurrenceCode = selectedRecurrence.code
+                                    )
+                                )
+                                onListChanged()
+
+                                if (selectedRecurrence != TaskRecurrence.NONE) {
+                                    val rules = storage.loadRecurringRules().toMutableList()
+                                    if (rules.none { it.text.equals(cleanText, ignoreCase = true) }) {
+                                        rules.add(
+                                            RecurringTaskRule(
+                                                text = cleanText,
+                                                recurrence = selectedRecurrence,
+                                                startDateIso = pageDate.toString()
+                                            )
+                                        )
+                                        storage.saveRecurringRules(rules)
+                                    }
+                                }
+                                onClearInput()
+                            }
+                        },
+                        modifier = Modifier.size(48.dp),
+                        shape = RoundedCornerShape(14.dp),
+                        colors = IconButtonDefaults.filledIconButtonColors(containerColor = accentColor)
+                    ) {
+                        Icon(Icons.Rounded.Add, contentDescription = "Adicionar", tint = Color.White)
                     }
-                },
-                modifier = Modifier.size(50.dp),
-                shape = RoundedCornerShape(16.dp),
-                colors = IconButtonDefaults.filledIconButtonColors(containerColor = accentColor)
-            ) {
-                Icon(Icons.Rounded.Add, contentDescription = "Adicionar", tint = Color.White)
+                }
+
+                Spacer(modifier = Modifier.height(8.dp))
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Repeat,
+                        contentDescription = "Repetição",
+                        tint = RosePrimary,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    TaskRecurrence.entries.forEach { rec ->
+                        val isSelected = selectedRecurrence == rec
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(9.dp))
+                                .background(if (isSelected) RosePrimary else BgCream)
+                                .border(1.dp, if (isSelected) RosePrimary else SandBeige, RoundedCornerShape(9.dp))
+                                .clickable { onSelectRecurrence(rec) }
+                                .padding(horizontal = 9.dp, vertical = 4.dp)
+                        ) {
+                            Text(
+                                text = rec.label,
+                                fontSize = 11.sp,
+                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                color = if (isSelected) Color.White else TextDark
+                            )
+                        }
+                    }
+                }
             }
         }
     }
 
     items(items, key = { it.id }) { item ->
+        val recObj = TaskRecurrence.fromCode(item.recurrenceCode)
         Card(
             modifier = Modifier.padding(horizontal = 16.dp),
             shape = RoundedCornerShape(16.dp),
@@ -5478,28 +5933,45 @@ fun LazyListScope.dailyTasksWithRemindersItems(
                         color = if (item.isDone) TextMuted else TextDark,
                         textDecoration = if (item.isDone) TextDecoration.LineThrough else TextDecoration.None
                     )
-                    if (item.reminderTime.isNotEmpty()) {
+                    if (item.reminderTime.isNotEmpty() || recObj != TaskRecurrence.NONE) {
                         Spacer(modifier = Modifier.height(3.dp))
-                        Row(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(RoseLight)
-                                .padding(horizontal = 7.dp, vertical = 2.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Alarm,
-                                contentDescription = null,
-                                tint = RosePrimary,
-                                modifier = Modifier.size(12.dp)
-                            )
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text(
-                                text = "Lembrete às ${item.reminderTime}",
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = RosePrimary
-                            )
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            if (recObj != TaskRecurrence.NONE) {
+                                Row(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(SageLight)
+                                        .padding(horizontal = 7.dp, vertical = 2.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(Icons.Rounded.Repeat, contentDescription = null, tint = FertileSage, modifier = Modifier.size(11.dp))
+                                    Spacer(modifier = Modifier.width(3.dp))
+                                    Text(
+                                        text = recObj.label,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = FertileSage
+                                    )
+                                }
+                            }
+                            if (item.reminderTime.isNotEmpty()) {
+                                Row(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(RoseLight)
+                                        .padding(horizontal = 7.dp, vertical = 2.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(Icons.Rounded.Alarm, contentDescription = null, tint = RosePrimary, modifier = Modifier.size(12.dp))
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(
+                                        text = item.reminderTime,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = RosePrimary
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -5554,24 +6026,24 @@ fun LazyListScope.dailyTasksWithRemindersItems(
                         if (item.reminderTime.isNotEmpty()) {
                             ReminderScheduler.cancelReminder(context, item.id)
                         }
+                        if (recObj != TaskRecurrence.NONE) {
+                            val rules = storage.loadRecurringRules().toMutableList()
+                            rules.removeAll { it.text.equals(item.text, ignoreCase = true) }
+                            storage.saveRecurringRules(rules)
+                        }
                         items.remove(item)
                         onListChanged()
                     },
                     modifier = Modifier.size(34.dp)
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.DeleteOutline,
-                        contentDescription = "Remover",
-                        tint = TextMuted,
-                        modifier = Modifier.size(20.dp)
-                    )
+                    Icon(Icons.Rounded.DeleteOutline, contentDescription = "Remover", tint = TextMuted, modifier = Modifier.size(20.dp))
                 }
             }
         }
     }
 }
 
-// ==================== ABA LEMBRETES (MEDICAÇÕES & TAREFAS AGENDADAS) ====================
+// ==================== ABA LEMBRETES ====================
 fun LazyListScope.medicationRemindersItems(
     context: Context,
     pageDate: LocalDate,
@@ -5912,7 +6384,7 @@ fun LazyListScope.medicationRemindersItems(
     }
 }
 
-// ==================== BLOCO RECOLHÍVEL DE TAREFAS SEM DATA DEFINIDA ====================
+// ==================== BLOCO RECOLHÍVEL DE TAREFAS SEM DATA ====================
 fun LazyListScope.undatedTasksBlockItem(
     isExpanded: Boolean,
     onToggleExpanded: () -> Unit,
@@ -5956,12 +6428,7 @@ fun LazyListScope.undatedTasksBlockItem(
                                 .background(RoseLight),
                             contentAlignment = Alignment.Center
                         ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Inbox,
-                                contentDescription = null,
-                                tint = RosePrimary,
-                                modifier = Modifier.size(18.dp)
-                            )
+                            Icon(Icons.Rounded.Inbox, contentDescription = null, tint = RosePrimary, modifier = Modifier.size(18.dp))
                         }
                         Spacer(modifier = Modifier.width(10.dp))
                         Column {
@@ -6118,12 +6585,7 @@ fun LazyListScope.undatedTasksBlockItem(
                                     },
                                     modifier = Modifier.size(28.dp)
                                 ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Close,
-                                        contentDescription = "Excluir",
-                                        tint = TextMuted,
-                                        modifier = Modifier.size(16.dp)
-                                    )
+                                    Icon(Icons.Rounded.Close, contentDescription = "Excluir", tint = TextMuted, modifier = Modifier.size(16.dp))
                                 }
                             }
                         }
@@ -6134,7 +6596,7 @@ fun LazyListScope.undatedTasksBlockItem(
     }
 }
 
-// ==================== EXTENSÕES DE ITENS PARA A LAZYCOLUMN UNIFICADA ====================
+// ==================== CHECKLISTS SIMPLES, COMPRAS, HÁBITOS E NOTAS ====================
 fun LazyListScope.simpleChecklistItems(
     placeholder: String,
     accentColor: Color,
@@ -6228,12 +6690,7 @@ fun LazyListScope.simpleChecklistItems(
                     items.remove(item)
                     onListChanged()
                 }) {
-                    Icon(
-                        imageVector = Icons.Rounded.DeleteOutline,
-                        contentDescription = "Remover",
-                        tint = TextMuted,
-                        modifier = Modifier.size(20.dp)
-                    )
+                    Icon(Icons.Rounded.DeleteOutline, contentDescription = "Remover", tint = TextMuted, modifier = Modifier.size(20.dp))
                 }
             }
         }
@@ -6288,13 +6745,7 @@ fun LazyListScope.shoppingItems(
                     FilledIconButton(
                         onClick = {
                             if (inputText.isNotBlank()) {
-                                items.add(
-                                    0,
-                                    CheckItem(
-                                        text = inputText.trim(),
-                                        tag = selectedCategory
-                                    )
-                                )
+                                items.add(0, CheckItem(text = inputText.trim(), tag = selectedCategory))
                                 onClearInput()
                                 onListChanged()
                             }
@@ -6308,14 +6759,7 @@ fun LazyListScope.shoppingItems(
                 }
 
                 Spacer(modifier = Modifier.height(8.dp))
-
-                Text(
-                    text = "Categoria do item:",
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = TextMuted
-                )
-
+                Text("Categoria do item:", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = TextMuted)
                 Spacer(modifier = Modifier.height(4.dp))
 
                 CategorySelectorRow(
@@ -6341,13 +6785,7 @@ fun LazyListScope.shoppingItems(
             FilterChip(
                 selected = filterCategory == "Todas",
                 onClick = { onSelectFilter("Todas") },
-                label = {
-                    Text(
-                        text = "Todas (${items.size})",
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                },
+                label = { Text("Todas (${items.size})", fontSize = 12.sp, fontWeight = FontWeight.SemiBold) },
                 shape = RoundedCornerShape(12.dp),
                 colors = FilterChipDefaults.filterChipColors(
                     containerColor = CardWhite,
@@ -6361,13 +6799,7 @@ fun LazyListScope.shoppingItems(
                 FilterChip(
                     selected = filterCategory == cat,
                     onClick = { onSelectFilter(cat) },
-                    label = {
-                        Text(
-                            text = "$cat ($count)",
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                    },
+                    label = { Text("$cat ($count)", fontSize = 12.sp, fontWeight = FontWeight.SemiBold) },
                     shape = RoundedCornerShape(12.dp),
                     colors = FilterChipDefaults.filterChipColors(
                         containerColor = CardWhite,
@@ -6425,33 +6857,27 @@ fun LazyListScope.shoppingItems(
                         textDecoration = if (item.isDone) TextDecoration.LineThrough else TextDecoration.None
                     )
                     if (item.tag.isNotEmpty()) {
-                        Spacer(modifier = Modifier.height(3.dp))
                         Box(
                             modifier = Modifier
-                                .clip(RoundedCornerShape(8.dp))
+                                .padding(top = 2.dp)
+                                .clip(RoundedCornerShape(6.dp))
                                 .background(accentColor.copy(alpha = 0.14f))
-                                .padding(horizontal = 8.dp, vertical = 2.dp)
+                                .padding(horizontal = 7.dp, vertical = 2.dp)
                         ) {
                             Text(
                                 text = item.tag,
-                                fontSize = 11.sp,
+                                fontSize = 10.sp,
                                 color = accentColor,
                                 fontWeight = FontWeight.Bold
                             )
                         }
                     }
                 }
-
                 IconButton(onClick = {
                     items.remove(item)
                     onListChanged()
                 }) {
-                    Icon(
-                        imageVector = Icons.Rounded.DeleteOutline,
-                        contentDescription = "Remover",
-                        tint = TextMuted,
-                        modifier = Modifier.size(20.dp)
-                    )
+                    Icon(Icons.Rounded.DeleteOutline, contentDescription = "Remover", tint = TextMuted, modifier = Modifier.size(20.dp))
                 }
             }
         }
@@ -6473,17 +6899,12 @@ fun LazyListScope.habitTrackerItems(
     habits: MutableList<HabitItem>,
     onHabitsChanged: () -> Unit
 ) {
-    val weekStart = selectedDate.with(TemporalAdjusters.previousOrSame(DayOfWeek.SUNDAY))
-    val weekDates = (0L..6L).map { weekStart.plusDays(it) }
-    val weekDayShortLabels = listOf("Dom", "Seg", "Ter", "Qua", "Qui", "Sex", "Sáb")
-
+    val startOfWeek = selectedDate.with(TemporalAdjusters.previousOrSame(DayOfWeek.SUNDAY))
+    val weekDates = (0L..6L).map { startOfWeek.plusDays(it) }
+    val weekLabels = listOf("D", "S", "T", "Q", "Q", "S", "S")
     val yearMonth = YearMonth.from(selectedDate)
     val daysInMonth = yearMonth.lengthOfMonth()
-    val firstDayOffset = yearMonth.atDay(1).dayOfWeek.value % 7
-
-    val localePt = Locale("pt", "BR")
-    val monthTitle = yearMonth.month.getDisplayName(TextStyle.FULL, localePt)
-        .replaceFirstChar { it.uppercase() }
+    val monthPrefix = yearMonth.toString()
 
     item(key = "habit_input") {
         Row(
@@ -6495,7 +6916,7 @@ fun LazyListScope.habitTrackerItems(
             OutlinedTextField(
                 value = newHabitName,
                 onValueChange = onNewHabitNameChange,
-                placeholder = { Text("Novo hábito (ex: Meditar 10 min)...", fontSize = 13.sp) },
+                placeholder = { Text("Novo hábito (ex: Meditar 10m)...", fontSize = 13.sp) },
                 modifier = Modifier.weight(1f),
                 singleLine = true,
                 shape = RoundedCornerShape(16.dp),
@@ -6519,106 +6940,50 @@ fun LazyListScope.habitTrackerItems(
                 shape = RoundedCornerShape(16.dp),
                 colors = IconButtonDefaults.filledIconButtonColors(containerColor = SageAccent)
             ) {
-                Icon(Icons.Rounded.Add, contentDescription = "Adicionar hábito", tint = Color.White)
+                Icon(Icons.Rounded.Add, contentDescription = "Adicionar", tint = Color.White)
             }
         }
     }
 
-    item(key = "habit_mode_selector") {
-        Card(
-            modifier = Modifier.padding(horizontal = 16.dp),
-            shape = RoundedCornerShape(18.dp),
-            colors = CardDefaults.cardColors(containerColor = CardWhite),
-            border = BorderStroke(1.dp, SandBeige)
+    item(key = "habit_mode_toggle") {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp)
+                .clip(RoundedCornerShape(14.dp))
+                .background(SandBeige)
+                .padding(4.dp),
+            horizontalArrangement = Arrangement.SpaceEvenly
         ) {
-            Column(modifier = Modifier.padding(14.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(
-                        imageVector = Icons.Rounded.Insights,
-                        contentDescription = null,
-                        tint = SageAccent,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = if (consistencyMode == HabitConsistencyMode.SEMANAL) {
-                            "Semana de ${weekDates.first().format(DateTimeFormatter.ofPattern("dd/MM"))} a ${weekDates.last().format(DateTimeFormatter.ofPattern("dd/MM"))}"
-                        } else {
-                            "Constância em $monthTitle de ${yearMonth.year}"
-                        },
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = TextDark
-                    )
-                }
-
-                Spacer(modifier = Modifier.height(10.dp))
-
-                Row(
+            HabitConsistencyMode.entries.forEach { mode ->
+                val isSelected = consistencyMode == mode
+                Box(
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(SageLight)
-                        .padding(4.dp),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        .weight(1f)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(if (isSelected) CardWhite else Color.Transparent)
+                        .clickable { onConsistencyModeChange(mode) }
+                        .padding(vertical = 7.dp),
+                    contentAlignment = Alignment.Center
                 ) {
-                    HabitConsistencyMode.entries.forEach { mode ->
-                        val isSelected = consistencyMode == mode
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(if (isSelected) SageAccent else Color.Transparent)
-                                .clickable { onConsistencyModeChange(mode) }
-                                .padding(vertical = 10.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Icon(
-                                    imageVector = if (mode == HabitConsistencyMode.SEMANAL) {
-                                        Icons.Rounded.ViewWeek
-                                    } else {
-                                        Icons.Rounded.CalendarMonth
-                                    },
-                                    contentDescription = mode.label,
-                                    tint = if (isSelected) Color.White else TextDark,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text(
-                                    text = mode.label,
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = if (isSelected) Color.White else TextDark
-                                )
-                            }
-                        }
-                    }
+                    Text(
+                        text = "Constância ${mode.label}",
+                        fontSize = 12.sp,
+                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                        color = if (isSelected) SageAccent else TextMuted
+                    )
                 }
             }
         }
     }
 
     items(habits, key = { it.id }) { habit ->
-        val completedSet = habit.completedDates.toSet()
-
-        val weeklyDoneCount = weekDates.count { completedSet.contains(it.toString()) }
-        val weeklyRatio = weeklyDoneCount / 7f
-        val weeklyPercent = (weeklyRatio * 100).toInt()
-
-        val monthPrefix = yearMonth.toString()
-        val monthlyDoneCount = completedSet.count { it.startsWith(monthPrefix) }
-        val monthlyRatio = monthlyDoneCount.toFloat() / daysInMonth.toFloat()
-        val monthlyPercent = (monthlyRatio * 100).toInt()
-
-        var streak = 0
-        var cursor = LocalDate.now()
-        if (!completedSet.contains(cursor.toString())) {
-            cursor = cursor.minusDays(1)
-        }
-        while (completedSet.contains(cursor.toString())) {
-            streak++
-            cursor = cursor.minusDays(1)
+        val doneInWeek = weekDates.count { habit.completedDates.contains(it.toString()) }
+        val doneInMonth = habit.completedDates.count { it.startsWith(monthPrefix) }
+        val progressPercent = if (consistencyMode == HabitConsistencyMode.SEMANAL) {
+            (doneInWeek * 100) / 7
+        } else {
+            (doneInMonth * 100) / daysInMonth
         }
 
         Card(
@@ -6636,41 +7001,20 @@ fun LazyListScope.habitTrackerItems(
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = habit.name,
-                            fontSize = 15.sp,
                             fontWeight = FontWeight.Bold,
+                            fontSize = 15.sp,
                             color = TextDark
                         )
-                        Spacer(modifier = Modifier.height(2.dp))
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = if (consistencyMode == HabitConsistencyMode.SEMANAL) {
-                                    "$weeklyDoneCount/7 dias ($weeklyPercent%)"
-                                } else {
-                                    "$monthlyDoneCount/$daysInMonth dias ($monthlyPercent%)"
-                                },
-                                fontSize = 12.sp,
-                                color = SageAccent,
-                                fontWeight = FontWeight.Bold
-                            )
-                            if (streak > 0) {
-                                Box(
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(6.dp))
-                                        .background(RoseLight)
-                                        .padding(horizontal = 6.dp, vertical = 1.dp)
-                                ) {
-                                    Text(
-                                        text = "🔥 ${streak}d seguidos",
-                                        fontSize = 10.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = RosePrimary
-                                    )
-                                }
-                            }
-                        }
+                        Text(
+                            text = if (consistencyMode == HabitConsistencyMode.SEMANAL) {
+                                "Semana: $doneInWeek de 7 dias ($progressPercent%)"
+                            } else {
+                                "Mês: $doneInMonth de $daysInMonth dias ($progressPercent%)"
+                            },
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = SageAccent
+                        )
                     }
 
                     IconButton(
@@ -6680,20 +7024,15 @@ fun LazyListScope.habitTrackerItems(
                         },
                         modifier = Modifier.size(28.dp)
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.DeleteOutline,
-                            contentDescription = "Remover hábito",
-                            tint = TextMuted,
-                            modifier = Modifier.size(18.dp)
-                        )
+                        Icon(Icons.Rounded.Close, contentDescription = "Excluir hábito", tint = TextMuted, modifier = Modifier.size(16.dp))
                     }
                 }
 
-                Spacer(modifier = Modifier.height(8.dp))
-
+                Spacer(modifier = Modifier.height(6.dp))
                 LinearProgressIndicator(
                     progress = {
-                        if (consistencyMode == HabitConsistencyMode.SEMANAL) weeklyRatio else monthlyRatio
+                        if (consistencyMode == HabitConsistencyMode.SEMANAL) doneInWeek / 7f
+                        else doneInMonth.toFloat() / daysInMonth.toFloat()
                     },
                     modifier = Modifier
                         .fillMaxWidth()
@@ -6702,8 +7041,7 @@ fun LazyListScope.habitTrackerItems(
                     color = SageAccent,
                     trackColor = SageLight
                 )
-
-                Spacer(modifier = Modifier.height(12.dp))
+                Spacer(modifier = Modifier.height(10.dp))
 
                 if (consistencyMode == HabitConsistencyMode.SEMANAL) {
                     Row(
@@ -6712,134 +7050,75 @@ fun LazyListScope.habitTrackerItems(
                     ) {
                         weekDates.forEachIndexed { idx, date ->
                             val iso = date.toString()
-                            val isDone = completedSet.contains(iso)
+                            val isChecked = habit.completedDates.contains(iso)
                             val isSelectedDay = date == selectedDate
-                            val isToday = date == LocalDate.now()
-
-                            Column(
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .clickable {
-                                        if (isDone) habit.completedDates.remove(iso)
-                                        else habit.completedDates.add(iso)
-                                        onHabitsChanged()
-                                    }
-                                    .padding(2.dp)
-                            ) {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
                                 Text(
-                                    text = weekDayShortLabels[idx],
-                                    fontSize = 10.sp,
-                                    fontWeight = if (isToday) FontWeight.Bold else FontWeight.Medium,
-                                    color = if (isToday) TodayAmber else TextMuted
+                                    text = weekLabels[idx],
+                                    fontSize = 11.sp,
+                                    fontWeight = if (isSelectedDay) FontWeight.Bold else FontWeight.Normal,
+                                    color = if (isSelectedDay) RosePrimary else TextMuted
                                 )
                                 Spacer(modifier = Modifier.height(4.dp))
                                 Box(
                                     modifier = Modifier
-                                        .size(36.dp)
+                                        .size(34.dp)
                                         .clip(CircleShape)
-                                        .background(if (isDone) SageAccent else SageLight)
-                                        .border(
-                                            width = if (isSelectedDay && !isDone) 1.5.dp else 0.dp,
-                                            color = if (isSelectedDay && !isDone) RosePrimary else Color.Transparent,
-                                            shape = CircleShape
-                                        ),
+                                        .background(if (isChecked) SageAccent else SageLight)
+                                        .border(if (isSelectedDay) 1.5.dp else 0.dp, RosePrimary, CircleShape)
+                                        .clickable {
+                                            if (isChecked) habit.completedDates.remove(iso)
+                                            else habit.completedDates.add(iso)
+                                            onHabitsChanged()
+                                        },
                                     contentAlignment = Alignment.Center
                                 ) {
-                                    if (isDone) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.Check,
-                                            contentDescription = "Concluído",
-                                            tint = Color.White,
-                                            modifier = Modifier.size(18.dp)
-                                        )
+                                    if (isChecked) {
+                                        Icon(Icons.Rounded.Check, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
                                     } else {
-                                        Text(
-                                            text = date.dayOfMonth.toString(),
-                                            fontSize = 12.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                            color = TextDark
-                                        )
+                                        Text(text = date.dayOfMonth.toString(), fontSize = 11.sp, color = TextDark)
                                     }
                                 }
                             }
                         }
                     }
                 } else {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(BgCream)
-                            .padding(10.dp)
-                    ) {
-                        Row(modifier = Modifier.fillMaxWidth()) {
-                            listOf("D", "S", "T", "Q", "Q", "S", "S").forEach { d ->
-                                Text(
-                                    text = d,
-                                    modifier = Modifier.weight(1f),
-                                    textAlign = TextAlign.Center,
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = TextMuted
-                                )
-                            }
-                        }
-                        Spacer(modifier = Modifier.height(6.dp))
-
-                        val totalCells = firstDayOffset + daysInMonth
-                        val rows = (totalCells + 6) / 7
-
-                        for (row in 0 until rows) {
+                    val monthChunks = (1..daysInMonth).chunked(7)
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        monthChunks.forEach { dayRow ->
                             Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(vertical = 2.dp)
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
-                                for (col in 0 until 7) {
-                                    val cellIndex = row * 7 + col
-                                    val dayNum = cellIndex - firstDayOffset + 1
-                                    if (dayNum in 1..daysInMonth) {
-                                        val cellDate = yearMonth.atDay(dayNum)
-                                        val iso = cellDate.toString()
-                                        val isDone = completedSet.contains(iso)
-                                        val isToday = cellDate == LocalDate.now()
-
-                                        Box(
-                                            modifier = Modifier
-                                                .weight(1f)
-                                                .aspectRatio(1f)
-                                                .padding(2.dp)
-                                                .clip(RoundedCornerShape(8.dp))
-                                                .background(
-                                                    when {
-                                                        isDone -> SageAccent
-                                                        isToday -> TodaySoftBg
-                                                        else -> CardWhite
-                                                    }
-                                                )
-                                                .border(
-                                                    width = if (isToday && !isDone) 1.dp else 0.dp,
-                                                    color = if (isToday && !isDone) TodayAmber else Color.Transparent,
-                                                    shape = RoundedCornerShape(8.dp)
-                                                )
-                                                .clickable {
-                                                    if (isDone) habit.completedDates.remove(iso)
-                                                    else habit.completedDates.add(iso)
-                                                    onHabitsChanged()
-                                                },
-                                            contentAlignment = Alignment.Center
-                                        ) {
-                                            Text(
-                                                text = dayNum.toString(),
-                                                fontSize = 11.sp,
-                                                fontWeight = if (isDone || isToday) FontWeight.Bold else FontWeight.Normal,
-                                                color = if (isDone) Color.White else TextDark
-                                            )
-                                        }
-                                    } else {
-                                        Spacer(modifier = Modifier.weight(1f))
+                                dayRow.forEach { dayNum ->
+                                    val cellDate = yearMonth.atDay(dayNum)
+                                    val iso = cellDate.toString()
+                                    val isChecked = habit.completedDates.contains(iso)
+                                    val isSelectedDay = cellDate == selectedDate
+                                    Box(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .aspectRatio(1f)
+                                            .clip(CircleShape)
+                                            .background(if (isChecked) SageAccent else SageLight)
+                                            .border(if (isSelectedDay) 1.5.dp else 0.dp, RosePrimary, CircleShape)
+                                            .clickable {
+                                                if (isChecked) habit.completedDates.remove(iso)
+                                                else habit.completedDates.add(iso)
+                                                onHabitsChanged()
+                                            },
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = dayNum.toString(),
+                                            fontSize = 11.sp,
+                                            fontWeight = if (isChecked || isSelectedDay) FontWeight.Bold else FontWeight.Normal,
+                                            color = if (isChecked) Color.White else TextDark
+                                        )
                                     }
+                                }
+                                repeat(7 - dayRow.size) {
+                                    Spacer(modifier = Modifier.weight(1f))
                                 }
                             }
                         }
@@ -6866,15 +7145,13 @@ fun LazyListScope.notesItems(
     notes: MutableList<NoteItem>,
     onNotesChanged: () -> Unit
 ) {
-    val noteAccent = Color(0xFF9C8E86)
+    val accentColor = Color(0xFF9C8E86)
     val filteredNotes = if (filterCategory == "Todas") notes.toList()
     else notes.filter { it.category.equals(filterCategory, ignoreCase = true) }
 
     item(key = "notes_input_card") {
         Card(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp),
+            modifier = Modifier.padding(horizontal = 16.dp),
             shape = RoundedCornerShape(18.dp),
             colors = CardDefaults.cardColors(containerColor = CardWhite),
             border = BorderStroke(1.dp, SandBeige)
@@ -6883,12 +7160,14 @@ fun LazyListScope.notesItems(
                 OutlinedTextField(
                     value = noteTitle,
                     onValueChange = onNoteTitleChange,
-                    placeholder = { Text("Título da nota...", fontSize = 13.sp) },
+                    placeholder = { Text("Título da anotação...", fontSize = 14.sp, fontWeight = FontWeight.SemiBold) },
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = true,
                     shape = RoundedCornerShape(12.dp),
                     colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = noteAccent,
+                        focusedContainerColor = BgCream,
+                        unfocusedContainerColor = BgCream,
+                        focusedBorderColor = RosePrimary,
                         unfocusedBorderColor = SandBeige
                     )
                 )
@@ -6896,36 +7175,31 @@ fun LazyListScope.notesItems(
                 OutlinedTextField(
                     value = noteContent,
                     onValueChange = onNoteContentChange,
-                    placeholder = { Text("Escreva sua anotação...", fontSize = 13.sp) },
+                    placeholder = { Text("Escreva seus pensamentos, listas ou lembretes...", fontSize = 13.sp) },
                     modifier = Modifier.fillMaxWidth(),
                     minLines = 2,
                     shape = RoundedCornerShape(12.dp),
                     colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = noteAccent,
+                        focusedContainerColor = BgCream,
+                        unfocusedContainerColor = BgCream,
+                        focusedBorderColor = RosePrimary,
                         unfocusedBorderColor = SandBeige
                     )
                 )
-                Spacer(modifier = Modifier.height(10.dp))
-
-                Text(
-                    text = "Categoria da nota:",
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = TextMuted
-                )
+                Spacer(modifier = Modifier.height(8.dp))
+                Text("Categoria da nota:", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = TextMuted)
                 Spacer(modifier = Modifier.height(4.dp))
 
                 CategorySelectorRow(
                     categories = categories,
                     selectedCategory = selectedCategory,
-                    accentColor = noteAccent,
+                    accentColor = accentColor,
                     onSelectCategory = onSelectCategory,
                     onOpenNewCategoryDialog = onOpenNewCategoryDialog,
                     onDeleteCategory = onDeleteCategory
                 )
 
                 Spacer(modifier = Modifier.height(10.dp))
-
                 Button(
                     onClick = {
                         if (noteTitle.isNotBlank() || noteContent.isNotBlank()) {
@@ -6933,7 +7207,7 @@ fun LazyListScope.notesItems(
                                 0,
                                 NoteItem(
                                     title = noteTitle.ifBlank { "Nota rápida" },
-                                    content = noteContent.trim(),
+                                    content = noteContent,
                                     date = LocalDate.now().format(DateTimeFormatter.ofPattern("dd/MM")),
                                     category = selectedCategory
                                 )
@@ -6943,10 +7217,10 @@ fun LazyListScope.notesItems(
                         }
                     },
                     modifier = Modifier.align(Alignment.End),
-                    colors = ButtonDefaults.buttonColors(containerColor = noteAccent),
+                    colors = ButtonDefaults.buttonColors(containerColor = RosePrimary),
                     shape = RoundedCornerShape(12.dp)
                 ) {
-                    Text("Guardar nota")
+                    Text("Adicionar Nota")
                 }
             }
         }
@@ -6963,37 +7237,24 @@ fun LazyListScope.notesItems(
             FilterChip(
                 selected = filterCategory == "Todas",
                 onClick = { onSelectFilter("Todas") },
-                label = {
-                    Text(
-                        text = "Todas (${notes.size})",
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                },
+                label = { Text("Todas (${notes.size})", fontSize = 12.sp, fontWeight = FontWeight.SemiBold) },
                 shape = RoundedCornerShape(12.dp),
                 colors = FilterChipDefaults.filterChipColors(
                     containerColor = CardWhite,
-                    selectedContainerColor = noteAccent,
+                    selectedContainerColor = accentColor,
                     selectedLabelColor = Color.White
                 )
             )
-
             categories.forEach { cat ->
                 val count = notes.count { it.category.equals(cat, ignoreCase = true) }
                 FilterChip(
                     selected = filterCategory == cat,
                     onClick = { onSelectFilter(cat) },
-                    label = {
-                        Text(
-                            text = "$cat ($count)",
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                    },
+                    label = { Text("$cat ($count)", fontSize = 12.sp, fontWeight = FontWeight.SemiBold) },
                     shape = RoundedCornerShape(12.dp),
                     colors = FilterChipDefaults.filterChipColors(
                         containerColor = CardWhite,
-                        selectedContainerColor = noteAccent,
+                        selectedContainerColor = accentColor,
                         selectedLabelColor = Color.White
                     )
                 )
@@ -7018,7 +7279,7 @@ fun LazyListScope.notesItems(
     items(filteredNotes, key = { it.id }) { note ->
         Card(
             modifier = Modifier.padding(horizontal = 16.dp),
-            shape = RoundedCornerShape(16.dp),
+            shape = RoundedCornerShape(18.dp),
             colors = CardDefaults.cardColors(containerColor = CardWhite),
             border = BorderStroke(1.dp, SandBeige)
         ) {
@@ -7028,58 +7289,41 @@ fun LazyListScope.notesItems(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Row(
-                        modifier = Modifier.weight(1f),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                        Text(text = note.title, fontWeight = FontWeight.Bold, fontSize = 15.sp, color = TextDark)
+                        Spacer(modifier = Modifier.width(8.dp))
                         Box(
                             modifier = Modifier
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(noteAccent.copy(alpha = 0.14f))
-                                .padding(horizontal = 8.dp, vertical = 2.dp)
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(accentColor.copy(alpha = 0.15f))
+                                .padding(horizontal = 7.dp, vertical = 2.dp)
                         ) {
-                            Text(
-                                text = note.category,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = noteAccent
-                            )
+                            Text(text = note.category, fontSize = 10.sp, fontWeight = FontWeight.Bold, color = accentColor)
                         }
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            text = note.title,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 15.sp,
-                            color = TextDark,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
                     }
-                    IconButton(
-                        onClick = {
-                            notes.remove(note)
-                            onNotesChanged()
-                        },
-                        modifier = Modifier.size(24.dp)
-                    ) {
-                        Icon(
-                            Icons.Rounded.Close,
-                            contentDescription = "Excluir nota",
-                            tint = TextMuted,
-                            modifier = Modifier.size(16.dp)
-                        )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(text = note.date, fontSize = 11.sp, color = RosePrimary, fontWeight = FontWeight.SemiBold)
+                        Spacer(modifier = Modifier.width(4.dp))
+                        IconButton(
+                            onClick = {
+                                notes.remove(note)
+                                onNotesChanged()
+                            },
+                            modifier = Modifier.size(24.dp)
+                        ) {
+                            Icon(Icons.Rounded.Close, contentDescription = "Remover nota", tint = TextMuted, modifier = Modifier.size(16.dp))
+                        }
                     }
                 }
-                Spacer(modifier = Modifier.height(6.dp))
-                Text(text = note.content, fontSize = 13.sp, color = TextDark)
-                Spacer(modifier = Modifier.height(6.dp))
-                Text(text = note.date, fontSize = 11.sp, color = TextMuted)
+                if (note.content.isNotEmpty()) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(text = note.content, fontSize = 13.sp, color = TextMuted)
+                }
             }
         }
     }
 }
 
-// ==================== COMPONENTES REUTILIZÁVEIS DE CATEGORIA ====================
 @Composable
 fun CategorySelectorRow(
     categories: List<String>,
@@ -7096,63 +7340,48 @@ fun CategorySelectorRow(
         horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        categories.forEach { category ->
-            val isSelected = category.equals(selectedCategory, ignoreCase = true)
+        categories.forEach { cat ->
+            val isSelected = selectedCategory.equals(cat, ignoreCase = true)
             Row(
                 modifier = Modifier
                     .clip(RoundedCornerShape(10.dp))
                     .background(if (isSelected) accentColor else BgCream)
-                    .border(
-                        1.dp,
-                        if (isSelected) accentColor else SandBeige,
-                        RoundedCornerShape(10.dp)
-                    )
-                    .clickable { onSelectCategory(category) }
-                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                    .clickable { onSelectCategory(cat) }
+                    .padding(start = 10.dp, end = if (categories.size > 1) 6.dp else 10.dp, top = 6.dp, bottom = 6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = category,
+                    text = cat,
                     fontSize = 12.sp,
                     fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
                     color = if (isSelected) Color.White else TextDark
                 )
                 if (categories.size > 1) {
-                    Spacer(modifier = Modifier.width(6.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
                     Icon(
                         imageVector = Icons.Rounded.Close,
-                        contentDescription = "Remover categoria $category",
+                        contentDescription = "Remover categoria",
                         tint = if (isSelected) Color.White.copy(alpha = 0.85f) else TextMuted,
                         modifier = Modifier
-                            .size(13.dp)
-                            .clickable { onDeleteCategory(category) }
+                            .size(14.dp)
+                            .clickable { onDeleteCategory(cat) }
                     )
                 }
             }
         }
 
-        Row(
+        Box(
             modifier = Modifier
                 .clip(RoundedCornerShape(10.dp))
-                .background(accentColor.copy(alpha = 0.12f))
-                .border(1.dp, accentColor, RoundedCornerShape(10.dp))
+                .background(RoseLight)
                 .clickable { onOpenNewCategoryDialog() }
-                .padding(horizontal = 10.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically
+                .padding(horizontal = 10.dp, vertical = 6.dp)
         ) {
-            Icon(
-                imageVector = Icons.Rounded.Add,
-                contentDescription = "Nova categoria",
-                tint = accentColor,
-                modifier = Modifier.size(14.dp)
-            )
-            Spacer(modifier = Modifier.width(3.dp))
-            Text(
-                text = "Nova",
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Bold,
-                color = accentColor
-            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Rounded.Add, contentDescription = "Criar categoria", tint = RosePrimary, modifier = Modifier.size(14.dp))
+                Spacer(modifier = Modifier.width(3.dp))
+                Text(text = "Nova", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = RosePrimary)
+            }
         }
     }
 }
@@ -7165,26 +7394,19 @@ fun NewCategoryDialog(
     onDismiss: () -> Unit,
     onConfirm: (String) -> Unit
 ) {
-    var categoryName by remember { mutableStateOf("") }
-
+    var text by remember { mutableStateOf("") }
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = CardWhite,
         title = {
-            Text(
-                text = title,
-                fontWeight = FontWeight.Bold,
-                fontSize = 17.sp,
-                color = TextDark
-            )
+            Text(text = title, fontWeight = FontWeight.Bold, fontSize = 17.sp, color = TextDark)
         },
         text = {
             OutlinedTextField(
-                value = categoryName,
-                onValueChange = { categoryName = it },
+                value = text,
+                onValueChange = { text = it },
                 placeholder = { Text(placeholder, fontSize = 13.sp) },
                 singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(12.dp),
                 colors = OutlinedTextFieldDefaults.colors(
                     focusedBorderColor = accentColor,
@@ -7194,11 +7416,7 @@ fun NewCategoryDialog(
         },
         confirmButton = {
             Button(
-                onClick = {
-                    if (categoryName.isNotBlank()) {
-                        onConfirm(categoryName)
-                    }
-                },
+                onClick = { if (text.isNotBlank()) onConfirm(text) },
                 colors = ButtonDefaults.buttonColors(containerColor = accentColor),
                 shape = RoundedCornerShape(10.dp)
             ) {
@@ -7219,18 +7437,18 @@ fun SectionBanner(title: String, subtitle: String, accentColor: Color) {
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(16.dp))
-            .background(accentColor.copy(alpha = 0.13f))
+            .background(accentColor.copy(alpha = 0.12f))
             .padding(horizontal = 14.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Box(
             modifier = Modifier
                 .width(4.dp)
-                .height(30.dp)
+                .height(28.dp)
                 .clip(CircleShape)
                 .background(accentColor)
         )
-        Spacer(modifier = Modifier.width(12.dp))
+        Spacer(modifier = Modifier.width(10.dp))
         Column {
             Text(text = title, fontWeight = FontWeight.Bold, fontSize = 15.sp, color = TextDark)
             Text(text = subtitle, fontSize = 12.sp, color = TextMuted)
