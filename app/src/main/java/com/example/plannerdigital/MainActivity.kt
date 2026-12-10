@@ -1,12 +1,16 @@
-package com.example.plannerdigital // <-- Mantenha o package original do seu projeto
+package com.example.plannerdigital
 
+import android.Manifest
+import android.content.ContentValues
 import android.content.Context
-import android.content.Intent
+import android.content.pm.PackageManager
 import android.os.Bundle
 import android.provider.CalendarContract
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -36,6 +40,7 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
 import org.json.JSONArray
 import org.json.JSONObject
 import java.time.LocalDate
@@ -45,8 +50,9 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.time.format.TextStyle
 import java.util.Locale
+import java.util.TimeZone
 
-// Paleta de Cores Clean & Feminina (Nude, Rosé Suave, Sálvia e Terracota)
+// Paleta de Cores Clean & Feminina
 val BgCream = Color(0xFFFAF7F5)
 val CardWhite = Color(0xFFFFFFFF)
 val RosePrimary = Color(0xFFC87D87)
@@ -85,28 +91,76 @@ fun PlannerAppTheme(content: @Composable () -> Unit) {
     MaterialTheme(colorScheme = colorScheme, content = content)
 }
 
-// Modelos de Dados
 enum class PlannerViewMode(val label: String, val icon: ImageVector) {
     DIARIO("Diário", Icons.Rounded.Today),
     MENSAL("Mensal", Icons.Rounded.CalendarMonth),
     ANUAL("Anual", Icons.Rounded.DateRange)
 }
 
-enum class PlannerSection(val title: String, val icon: ImageVector, val color: Color) {
-    TAREFAS("Tarefas", Icons.Rounded.CheckCircleOutline, RosePrimary),
-    HABITOS("Hábitos", Icons.Rounded.AutoAwesome, SageAccent),
-    CASA("Rotina da Casa", Icons.Rounded.Home, Color(0xFFC99E76)),
-    TRABALHO("Trabalho", Icons.Rounded.WorkOutline, Color(0xFF8A9AB8)),
-    COMPRAS("Compras", Icons.Rounded.ShoppingBag, Color(0xFFD1889E)),
-    SENTIMENTOS("Sentimentos", Icons.Rounded.FavoriteBorder, Color(0xFFB8869B)),
-    NOTAS("Notas", Icons.Rounded.EditNote, Color(0xFF9C8E86))
+enum class PlannerSection(
+    val title: String,
+    val bannerTitle: String,
+    val bannerSubtitle: String,
+    val icon: ImageVector,
+    val color: Color
+) {
+    TAREFAS(
+        "Tarefas",
+        "Lista de Tarefas do Dia",
+        "Organize suas prioridades pessoais e agenda",
+        Icons.Rounded.CheckCircleOutline,
+        RosePrimary
+    ),
+    HABITOS(
+        "Hábitos",
+        "Habit Tracker",
+        "Acompanhe sua constância ao longo da semana",
+        Icons.Rounded.AutoAwesome,
+        SageAccent
+    ),
+    CASA(
+        "Rotina da Casa",
+        "Rotina da Casa",
+        "Cuidados, limpeza e organização do lar",
+        Icons.Rounded.Home,
+        Color(0xFFC99E76)
+    ),
+    TRABALHO(
+        "Trabalho",
+        "Tarefas do Trabalho",
+        "Foco, reuniões e entregas profissionais",
+        Icons.Rounded.WorkOutline,
+        Color(0xFF8A9AB8)
+    ),
+    COMPRAS(
+        "Compras",
+        "Lista de Compras",
+        "Mercado, farmácia e itens para reposição",
+        Icons.Rounded.ShoppingBag,
+        Color(0xFFD1889E)
+    ),
+    SENTIMENTOS(
+        "Sentimentos",
+        "Diário de Sentimentos",
+        "Um espaço seguro para acolher suas emoções",
+        Icons.Rounded.FavoriteBorder,
+        Color(0xFFB8869B)
+    ),
+    NOTAS(
+        "Notas",
+        "Notas & Lembretes",
+        "Anote ideias soltas, listas rápidas e inspirações",
+        Icons.Rounded.EditNote,
+        Color(0xFF9C8E86)
+    )
 }
 
 data class CheckItem(
     val id: Long = System.nanoTime(),
     val text: String,
     val isDone: Boolean = false,
-    val tag: String = ""
+    val tag: String = "",
+    val calendarEventId: Long? = null
 )
 
 data class HabitItem(
@@ -130,7 +184,112 @@ data class NoteItem(
     val date: String
 )
 
-// ==================== GERENCIADOR DE PERSISTÊNCIA LOCAL ====================
+// ==================== SINCRONIZAÇÃO NATIVA COM GOOGLE AGENDA ====================
+object GoogleCalendarSyncHelper {
+
+    fun hasPermissions(context: Context): Boolean {
+        val readGranted = ContextCompat.checkSelfPermission(
+            context, Manifest.permission.READ_CALENDAR
+        ) == PackageManager.PERMISSION_GRANTED
+        val writeGranted = ContextCompat.checkSelfPermission(
+            context, Manifest.permission.WRITE_CALENDAR
+        ) == PackageManager.PERMISSION_GRANTED
+        return readGranted && writeGranted
+    }
+
+    private fun getPrimaryCalendarId(context: Context): Long? {
+        val projection = arrayOf(
+            CalendarContract.Calendars._ID,
+            CalendarContract.Calendars.IS_PRIMARY
+        )
+        val uri = CalendarContract.Calendars.CONTENT_URI
+        context.contentResolver.query(uri, projection, null, null, null)?.use { cursor ->
+            var fallbackId: Long? = null
+            while (cursor.moveToNext()) {
+                val id = cursor.getLong(0)
+                val isPrimary = cursor.getInt(1) == 1
+                if (isPrimary) return id
+                if (fallbackId == null) fallbackId = id
+            }
+            return fallbackId
+        }
+        return null
+    }
+
+    fun importEventsForDate(context: Context, date: LocalDate): List<CheckItem> {
+        if (!hasPermissions(context)) return emptyList()
+
+        val zone = ZoneId.systemDefault()
+        val startMillis = date.atStartOfDay(zone).toInstant().toEpochMilli()
+        val endMillis = date.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli() - 1
+
+        val projection = arrayOf(
+            CalendarContract.Events._ID,
+            CalendarContract.Events.TITLE,
+            CalendarContract.Events.DTSTART
+        )
+
+        val selection = "(${CalendarContract.Events.DTSTART} >= ?) AND (${CalendarContract.Events.DTSTART} <= ?) AND (${CalendarContract.Events.DELETED} != 1)"
+        val selectionArgs = arrayOf(startMillis.toString(), endMillis.toString())
+
+        val imported = mutableListOf<CheckItem>()
+        try {
+            context.contentResolver.query(
+                CalendarContract.Events.CONTENT_URI,
+                projection,
+                selection,
+                selectionArgs,
+                "${CalendarContract.Events.DTSTART} ASC"
+            )?.use { cursor ->
+                while (cursor.moveToNext()) {
+                    val eventId = cursor.getLong(0)
+                    val title = cursor.getString(1) ?: continue
+                    if (title.isNotBlank()) {
+                        imported.add(
+                            CheckItem(
+                                text = title,
+                                isDone = false,
+                                tag = "Google Agenda",
+                                calendarEventId = eventId
+                            )
+                        )
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+        return imported
+    }
+
+    fun exportTaskToCalendar(context: Context, title: String, date: LocalDate): Long? {
+        if (!hasPermissions(context)) return null
+        val calendarId = getPrimaryCalendarId(context) ?: return null
+
+        val startMillis = date.atTime(9, 0)
+            .atZone(ZoneId.systemDefault())
+            .toInstant()
+            .toEpochMilli()
+        val endMillis = startMillis + 60 * 60 * 1000
+
+        val values = ContentValues().apply {
+            put(CalendarContract.Events.DTSTART, startMillis)
+            put(CalendarContract.Events.DTEND, endMillis)
+            put(CalendarContract.Events.TITLE, title)
+            put(CalendarContract.Events.DESCRIPTION, "Sincronizado pelo Meu Planner")
+            put(CalendarContract.Events.CALENDAR_ID, calendarId)
+            put(CalendarContract.Events.EVENT_TIMEZONE, TimeZone.getDefault().id)
+        }
+
+        return try {
+            val uri = context.contentResolver.insert(CalendarContract.Events.CONTENT_URI, values)
+            uri?.lastPathSegment?.toLongOrNull()
+        } catch (_: Exception) {
+            null
+        }
+    }
+}
+
+// ==================== PERSISTÊNCIA LOCAL ====================
 class PlannerStorage(context: Context) {
     private val prefs = context.getSharedPreferences("planner_digital_prefs", Context.MODE_PRIVATE)
 
@@ -142,6 +301,7 @@ class PlannerStorage(context: Context) {
                 put("text", item.text)
                 put("isDone", item.isDone)
                 put("tag", item.tag)
+                if (item.calendarEventId != null) put("calendarEventId", item.calendarEventId)
             }
             array.put(obj)
         }
@@ -158,10 +318,11 @@ class PlannerStorage(context: Context) {
                     id = obj.optLong("id", System.nanoTime() + i),
                     text = obj.getString("text"),
                     isDone = obj.optBoolean("isDone", false),
-                    tag = obj.optString("tag", "")
+                    tag = obj.optString("tag", ""),
+                    calendarEventId = if (obj.has("calendarEventId")) obj.getLong("calendarEventId") else null
                 )
             }
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             defaultItems
         }
     }
@@ -198,7 +359,7 @@ class PlannerStorage(context: Context) {
                     daysDone = stateDays
                 )
             }
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             defaultItems
         }
     }
@@ -232,7 +393,7 @@ class PlannerStorage(context: Context) {
                     note = obj.getString("note")
                 )
             }
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             defaultItems
         }
     }
@@ -264,13 +425,12 @@ class PlannerStorage(context: Context) {
                     date = obj.getString("date")
                 )
             }
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             defaultItems
         }
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun PlannerMainScreen() {
     val context = LocalContext.current
@@ -280,7 +440,6 @@ fun PlannerMainScreen() {
     var viewMode by remember { mutableStateOf(PlannerViewMode.DIARIO) }
     var activeSection by remember { mutableStateOf(PlannerSection.TAREFAS) }
 
-    // Estados carregados do SharedPreferences (com exemplos apenas na 1ª abertura)
     val dailyTasks = remember {
         mutableStateListOf<CheckItem>().apply {
             addAll(
@@ -288,8 +447,7 @@ fun PlannerMainScreen() {
                     "daily_tasks",
                     listOf(
                         CheckItem(text = "Revisar compromissos da semana", isDone = true),
-                        CheckItem(text = "Beber 2L de água ao longo do dia", isDone = false),
-                        CheckItem(text = "Separar 30 min para descanso", isDone = false)
+                        CheckItem(text = "Beber 2L de água ao longo do dia", isDone = false)
                     )
                 )
             )
@@ -303,8 +461,7 @@ fun PlannerMainScreen() {
                     "work_tasks",
                     listOf(
                         CheckItem(text = "Responder e-mails pendentes", tag = "Prioridade"),
-                        CheckItem(text = "Alinhar cronograma da equipe", tag = "Reunião"),
-                        CheckItem(text = "Organizar pasta de relatórios", tag = "Rotina")
+                        CheckItem(text = "Alinhar cronograma da equipe", tag = "Reunião")
                     )
                 )
             )
@@ -318,9 +475,7 @@ fun PlannerMainScreen() {
                     "home_routines",
                     listOf(
                         CheckItem(text = "Arejar quartos e arrumar camas", tag = "Manhã"),
-                        CheckItem(text = "Higienizar bancada da cozinha", tag = "Diário"),
-                        CheckItem(text = "Colocar roupa para lavar", tag = "Lavanderia"),
-                        CheckItem(text = "Organizar sala antes de dormir", tag = "Noite")
+                        CheckItem(text = "Higienizar bancada da cozinha", tag = "Diário")
                     )
                 )
             )
@@ -334,7 +489,6 @@ fun PlannerMainScreen() {
                     "shopping_list",
                     listOf(
                         CheckItem(text = "Frutas frescas e folhas", tag = "Hortifruti"),
-                        CheckItem(text = "Aveia em flocos e café", tag = "Mercearia"),
                         CheckItem(text = "Sabão líquido neutro", tag = "Limpeza")
                     )
                 )
@@ -349,8 +503,7 @@ fun PlannerMainScreen() {
                     listOf(
                         HabitItem(name = "Hidratação (2L)"),
                         HabitItem(name = "Leitura (15 min)"),
-                        HabitItem(name = "Movimentar o corpo"),
-                        HabitItem(name = "Skincare noturno")
+                        HabitItem(name = "Movimentar o corpo")
                     )
                 )
             )
@@ -381,10 +534,81 @@ fun PlannerMainScreen() {
                     listOf(
                         NoteItem(
                             title = "Ideias para o fim de semana",
-                            content = "Passeio ao ar livre pela manhã e preparar um jantar especial em casa.",
+                            content = "Passeio ao ar livre pela manhã e jantar especial em casa.",
                             date = "Hoje"
                         )
                     )
+                )
+            )
+        }
+    }
+
+    // Função de sincronização bidirecional
+    fun syncWithGoogleCalendar(showFeedback: Boolean = false) {
+        if (!GoogleCalendarSyncHelper.hasPermissions(context)) return
+
+        // 1. Importar eventos do Google Agenda da data selecionada para o app
+        val importedEvents = GoogleCalendarSyncHelper.importEventsForDate(context, selectedDate)
+        var addedCount = 0
+        importedEvents.forEach { eventItem ->
+            val alreadyExists = dailyTasks.any {
+                (it.calendarEventId != null && it.calendarEventId == eventItem.calendarEventId) ||
+                        it.text.equals(eventItem.text, ignoreCase = true)
+            }
+            if (!alreadyExists) {
+                dailyTasks.add(0, eventItem)
+                addedCount++
+            }
+        }
+
+        // 2. Exportar tarefas do app que ainda não estão no Google Agenda
+        var exportedCount = 0
+        for (i in dailyTasks.indices) {
+            val task = dailyTasks[i]
+            if (task.calendarEventId == null && !task.isDone) {
+                val createdId = GoogleCalendarSyncHelper.exportTaskToCalendar(context, task.text, selectedDate)
+                if (createdId != null) {
+                    dailyTasks[i] = task.copy(calendarEventId = createdId, tag = "Sincronizado")
+                    exportedCount++
+                }
+            }
+        }
+
+        storage.saveCheckList("daily_tasks", dailyTasks)
+
+        if (showFeedback) {
+            Toast.makeText(
+                context,
+                "Agenda sincronizada: $addedCount importado(s), $exportedCount enviado(s).",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
+
+    val permissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { permissions ->
+        val granted = permissions.values.all { it }
+        if (granted) {
+            syncWithGoogleCalendar(showFeedback = true)
+        } else {
+            Toast.makeText(
+                context,
+                "Permita o acesso à Agenda para importar e exportar eventos.",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
+
+    // Sincroniza automaticamente ao abrir e sempre que mudar o dia selecionado
+    LaunchedEffect(selectedDate) {
+        if (GoogleCalendarSyncHelper.hasPermissions(context)) {
+            syncWithGoogleCalendar(showFeedback = false)
+        } else {
+            permissionLauncher.launch(
+                arrayOf(
+                    Manifest.permission.READ_CALENDAR,
+                    Manifest.permission.WRITE_CALENDAR
                 )
             )
         }
@@ -398,13 +622,16 @@ fun PlannerMainScreen() {
                 viewMode = viewMode,
                 onViewModeChange = { viewMode = it },
                 onSyncGoogleCalendar = {
-                    openGoogleCalendarEvent(
-                        context = context,
-                        title = "Planejamento - ${selectedDate.format(DateTimeFormatter.ofPattern("dd/MM/yyyy"))}",
-                        description = "Tarefas do Planner Digital:\n" +
-                                dailyTasks.filter { !it.isDone }.joinToString("\n") { "• ${it.text}" },
-                        date = selectedDate
-                    )
+                    if (GoogleCalendarSyncHelper.hasPermissions(context)) {
+                        syncWithGoogleCalendar(showFeedback = true)
+                    } else {
+                        permissionLauncher.launch(
+                            arrayOf(
+                                Manifest.permission.READ_CALENDAR,
+                                Manifest.permission.WRITE_CALENDAR
+                            )
+                        )
+                    }
                 }
             )
         }
@@ -457,12 +684,27 @@ fun PlannerMainScreen() {
                         notesList = notesList,
                         onSaveNotes = { storage.saveNotes(notesList) },
                         onExportTaskToGoogleCalendar = { taskTitle ->
-                            openGoogleCalendarEvent(
-                                context = context,
-                                title = taskTitle,
-                                description = "Criado pelo meu Planner Digital",
-                                date = selectedDate
-                            )
+                            if (GoogleCalendarSyncHelper.hasPermissions(context)) {
+                                val id = GoogleCalendarSyncHelper.exportTaskToCalendar(
+                                    context, taskTitle, selectedDate
+                                )
+                                if (id != null) {
+                                    Toast.makeText(
+                                        context,
+                                        "Salvo no Google Agenda!",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                }
+                                id
+                            } else {
+                                permissionLauncher.launch(
+                                    arrayOf(
+                                        Manifest.permission.READ_CALENDAR,
+                                        Manifest.permission.WRITE_CALENDAR
+                                    )
+                                )
+                                null
+                            }
                         }
                     )
                 }
@@ -524,13 +766,13 @@ fun PlannerHeader(
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
                 ) {
                     Icon(
-                        imageVector = Icons.Rounded.EventAvailable,
-                        contentDescription = "Google Agenda",
+                        imageVector = Icons.Rounded.Sync,
+                        contentDescription = "Sincronizar Agenda",
                         modifier = Modifier.size(18.dp)
                     )
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(
-                        text = "Google Agenda",
+                        text = "Sincronizar",
                         fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold
                     )
@@ -768,7 +1010,7 @@ fun MonthlyView(
     }
 }
 
-// ==================== VISÃO DIÁRIA + ABAS TEMÁTICAS ====================
+// ==================== VISÃO DIÁRIA (TOPO FIXO ATÉ O BANNER DA ABA) ====================
 @Composable
 fun DailyView(
     selectedDate: LocalDate,
@@ -789,7 +1031,7 @@ fun DailyView(
     onSaveMoods: () -> Unit,
     notesList: MutableList<NoteItem>,
     onSaveNotes: () -> Unit,
-    onExportTaskToGoogleCalendar: (String) -> Unit
+    onExportTaskToGoogleCalendar: (String) -> Long?
 ) {
     val localePt = Locale("pt", "BR")
     val dayOfWeekName = selectedDate.dayOfWeek.getDisplayName(TextStyle.FULL, localePt)
@@ -797,6 +1039,7 @@ fun DailyView(
     val formattedDate = selectedDate.format(DateTimeFormatter.ofPattern("dd 'de' MMMM", localePt))
 
     Column(modifier = Modifier.fillMaxSize()) {
+        // 1. Navegação do dia (FIXO)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -839,6 +1082,7 @@ fun DailyView(
             }
         }
 
+        // 2. Carrossel horizontal das 7 abas (FIXO)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -884,37 +1128,46 @@ fun DailyView(
 
         Spacer(modifier = Modifier.height(8.dp))
 
+        // 3. Banner explicativo da aba selecionada (FIXO — último elemento fixo antes da área rolável)
+        Box(modifier = Modifier.padding(horizontal = 16.dp)) {
+            SectionBanner(
+                title = activeSection.bannerTitle,
+                subtitle = activeSection.bannerSubtitle,
+                accentColor = activeSection.color
+            )
+        }
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        // 4. Área abaixo do banner: TUDO aqui dentro rola livremente
         Box(
             modifier = Modifier
-                .fillMaxSize()
+                .weight(1f)
+                .fillMaxWidth()
                 .padding(horizontal = 16.dp)
         ) {
             when (activeSection) {
                 PlannerSection.TAREFAS -> ChecklistSection(
-                    title = "Lista de Tarefas do Dia",
-                    subtitle = "Organize suas prioridades pessoais",
-                    placeholder = "Nova tarefa pessoal...",
+                    placeholder = "Nova tarefa (sincroniza com Google Agenda)...",
                     accentColor = RosePrimary,
                     items = dailyTasks,
                     onListChanged = onSaveDailyTasks,
+                    autoExportOnAdd = true,
                     showCalendarExport = true,
                     onExportToCalendar = onExportTaskToGoogleCalendar
                 )
 
                 PlannerSection.TRABALHO -> ChecklistSection(
-                    title = "Tarefas do Trabalho",
-                    subtitle = "Foco, reuniões e entregas profissionais",
                     placeholder = "Nova demanda de trabalho...",
                     accentColor = Color(0xFF8A9AB8),
                     items = workTasks,
                     onListChanged = onSaveWorkTasks,
+                    autoExportOnAdd = true,
                     showCalendarExport = true,
                     onExportToCalendar = onExportTaskToGoogleCalendar
                 )
 
                 PlannerSection.CASA -> ChecklistSection(
-                    title = "Rotina da Casa",
-                    subtitle = "Cuidados, limpeza e organização do lar",
                     placeholder = "Adicionar cuidado com a casa...",
                     accentColor = Color(0xFFC99E76),
                     items = homeRoutines,
@@ -922,8 +1175,6 @@ fun DailyView(
                 )
 
                 PlannerSection.COMPRAS -> ChecklistSection(
-                    title = "Lista de Compras",
-                    subtitle = "Mercado, farmácia e itens para reposição",
                     placeholder = "Adicionar item à lista...",
                     accentColor = Color(0xFFD1889E),
                     items = shoppingList,
@@ -950,126 +1201,143 @@ fun DailyView(
     }
 }
 
-// ==================== COMPONENTE REUTILIZÁVEL DE CHECKLIST ====================
+// ==================== CHECKLIST COM ROLAGEM UNIFICADA ====================
 @Composable
 fun ChecklistSection(
-    title: String,
-    subtitle: String,
     placeholder: String,
     accentColor: Color,
     items: MutableList<CheckItem>,
     onListChanged: () -> Unit,
+    autoExportOnAdd: Boolean = false,
     showCalendarExport: Boolean = false,
-    onExportToCalendar: (String) -> Unit = {}
+    onExportToCalendar: (String) -> Long? = { null }
 ) {
     var newText by remember { mutableStateOf("") }
 
-    Column(modifier = Modifier.fillMaxSize()) {
-        SectionBanner(title = title, subtitle = subtitle, accentColor = accentColor)
-
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            OutlinedTextField(
-                value = newText,
-                onValueChange = { newText = it },
-                placeholder = { Text(placeholder, fontSize = 13.sp, color = TextMuted) },
-                modifier = Modifier.weight(1f),
-                singleLine = true,
-                shape = RoundedCornerShape(16.dp),
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedContainerColor = CardWhite,
-                    unfocusedContainerColor = CardWhite,
-                    focusedBorderColor = accentColor,
-                    unfocusedBorderColor = SandBeige
-                )
-            )
-            Spacer(modifier = Modifier.width(8.dp))
-            FilledIconButton(
-                onClick = {
-                    if (newText.isNotBlank()) {
-                        items.add(0, CheckItem(text = newText.trim()))
-                        newText = ""
-                        onListChanged()
-                    }
-                },
-                modifier = Modifier.size(50.dp),
-                shape = RoundedCornerShape(16.dp),
-                colors = IconButtonDefaults.filledIconButtonColors(containerColor = accentColor)
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+        contentPadding = PaddingValues(top = 4.dp, bottom = 28.dp)
+    ) {
+        // Campo de inserção rola junto com os itens
+        item {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 4.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Icon(Icons.Rounded.Add, contentDescription = "Adicionar", tint = Color.White)
+                OutlinedTextField(
+                    value = newText,
+                    onValueChange = { newText = it },
+                    placeholder = { Text(placeholder, fontSize = 13.sp, color = TextMuted) },
+                    modifier = Modifier.weight(1f),
+                    singleLine = true,
+                    shape = RoundedCornerShape(16.dp),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedContainerColor = CardWhite,
+                        unfocusedContainerColor = CardWhite,
+                        focusedBorderColor = accentColor,
+                        unfocusedBorderColor = SandBeige
+                    )
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                FilledIconButton(
+                    onClick = {
+                        if (newText.isNotBlank()) {
+                            val cleanText = newText.trim()
+                            val eventId = if (autoExportOnAdd) onExportToCalendar(cleanText) else null
+                            items.add(
+                                0,
+                                CheckItem(
+                                    text = cleanText,
+                                    tag = if (eventId != null) "Google Agenda" else "",
+                                    calendarEventId = eventId
+                                )
+                            )
+                            newText = ""
+                            onListChanged()
+                        }
+                    },
+                    modifier = Modifier.size(50.dp),
+                    shape = RoundedCornerShape(16.dp),
+                    colors = IconButtonDefaults.filledIconButtonColors(containerColor = accentColor)
+                ) {
+                    Icon(Icons.Rounded.Add, contentDescription = "Adicionar", tint = Color.White)
+                }
             }
         }
 
-        LazyColumn(
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-            contentPadding = PaddingValues(bottom = 24.dp)
-        ) {
-            items(items, key = { it.id }) { item ->
-                Card(
-                    shape = RoundedCornerShape(16.dp),
-                    colors = CardDefaults.cardColors(containerColor = CardWhite),
-                    border = BorderStroke(1.dp, SandBeige)
+        items(items, key = { it.id }) { item ->
+            Card(
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = CardWhite),
+                border = BorderStroke(1.dp, SandBeige)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Checkbox(
-                            checked = item.isDone,
-                            onCheckedChange = { checked ->
+                    Checkbox(
+                        checked = item.isDone,
+                        onCheckedChange = { checked ->
+                            val idx = items.indexOf(item)
+                            if (idx >= 0) {
+                                items[idx] = item.copy(isDone = checked)
+                                onListChanged()
+                            }
+                        },
+                        colors = CheckboxDefaults.colors(checkedColor = accentColor)
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = item.text,
+                            fontSize = 14.sp,
+                            color = if (item.isDone) TextMuted else TextDark,
+                            textDecoration = if (item.isDone) TextDecoration.LineThrough else TextDecoration.None
+                        )
+                        if (item.tag.isNotEmpty()) {
+                            Text(
+                                text = item.tag,
+                                fontSize = 11.sp,
+                                color = accentColor,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+
+                    if (showCalendarExport) {
+                        IconButton(onClick = {
+                            val newId = onExportToCalendar(item.text)
+                            if (newId != null) {
                                 val idx = items.indexOf(item)
                                 if (idx >= 0) {
-                                    items[idx] = item.copy(isDone = checked)
+                                    items[idx] = item.copy(calendarEventId = newId, tag = "Google Agenda")
                                     onListChanged()
                                 }
-                            },
-                            colors = CheckboxDefaults.colors(checkedColor = accentColor)
-                        )
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = item.text,
-                                fontSize = 14.sp,
-                                color = if (item.isDone) TextMuted else TextDark,
-                                textDecoration = if (item.isDone) TextDecoration.LineThrough else TextDecoration.None
-                            )
-                            if (item.tag.isNotEmpty()) {
-                                Text(
-                                    text = item.tag,
-                                    fontSize = 11.sp,
-                                    color = accentColor,
-                                    fontWeight = FontWeight.SemiBold
-                                )
                             }
-                        }
-
-                        if (showCalendarExport) {
-                            IconButton(onClick = { onExportToCalendar(item.text) }) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Event,
-                                    contentDescription = "Enviar para Google Agenda",
-                                    tint = accentColor,
-                                    modifier = Modifier.size(20.dp)
-                                )
-                            }
-                        }
-
-                        IconButton(onClick = {
-                            items.remove(item)
-                            onListChanged()
                         }) {
                             Icon(
-                                imageVector = Icons.Rounded.DeleteOutline,
-                                contentDescription = "Remover",
-                                tint = TextMuted,
+                                imageVector = if (item.calendarEventId != null) Icons.Rounded.EventAvailable else Icons.Rounded.Event,
+                                contentDescription = "Enviar para Google Agenda",
+                                tint = accentColor,
                                 modifier = Modifier.size(20.dp)
                             )
                         }
+                    }
+
+                    IconButton(onClick = {
+                        items.remove(item)
+                        onListChanged()
+                    }) {
+                        Icon(
+                            imageVector = Icons.Rounded.DeleteOutline,
+                            contentDescription = "Remover",
+                            tint = TextMuted,
+                            modifier = Modifier.size(20.dp)
+                        )
                     }
                 }
             }
@@ -1077,7 +1345,7 @@ fun ChecklistSection(
     }
 }
 
-// ==================== HABIT TRACKER SEMANAL ====================
+// ==================== HABIT TRACKER COM ROLAGEM UNIFICADA ====================
 @Composable
 fun HabitTrackerSection(
     habits: MutableList<HabitItem>,
@@ -1086,119 +1354,114 @@ fun HabitTrackerSection(
     var newHabitName by remember { mutableStateOf("") }
     val daysOfWeek = listOf("S", "T", "Q", "Q", "S", "S", "D")
 
-    Column(modifier = Modifier.fillMaxSize()) {
-        SectionBanner(
-            title = "Habit Tracker",
-            subtitle = "Acompanhe sua constância ao longo da semana",
-            accentColor = SageAccent
-        )
-
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            OutlinedTextField(
-                value = newHabitName,
-                onValueChange = { newHabitName = it },
-                placeholder = { Text("Novo hábito (ex: Meditar 10 min)...", fontSize = 13.sp) },
-                modifier = Modifier.weight(1f),
-                singleLine = true,
-                shape = RoundedCornerShape(16.dp),
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedContainerColor = CardWhite,
-                    unfocusedContainerColor = CardWhite,
-                    focusedBorderColor = SageAccent,
-                    unfocusedBorderColor = SandBeige
-                )
-            )
-            Spacer(modifier = Modifier.width(8.dp))
-            FilledIconButton(
-                onClick = {
-                    if (newHabitName.isNotBlank()) {
-                        habits.add(HabitItem(name = newHabitName.trim()))
-                        newHabitName = ""
-                        onHabitsChanged()
-                    }
-                },
-                modifier = Modifier.size(50.dp),
-                shape = RoundedCornerShape(16.dp),
-                colors = IconButtonDefaults.filledIconButtonColors(containerColor = SageAccent)
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+        contentPadding = PaddingValues(top = 4.dp, bottom = 28.dp)
+    ) {
+        item {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 2.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Icon(Icons.Rounded.Add, contentDescription = "Adicionar hábito", tint = Color.White)
+                OutlinedTextField(
+                    value = newHabitName,
+                    onValueChange = { newHabitName = it },
+                    placeholder = { Text("Novo hábito (ex: Meditar 10 min)...", fontSize = 13.sp) },
+                    modifier = Modifier.weight(1f),
+                    singleLine = true,
+                    shape = RoundedCornerShape(16.dp),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedContainerColor = CardWhite,
+                        unfocusedContainerColor = CardWhite,
+                        focusedBorderColor = SageAccent,
+                        unfocusedBorderColor = SandBeige
+                    )
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                FilledIconButton(
+                    onClick = {
+                        if (newHabitName.isNotBlank()) {
+                            habits.add(HabitItem(name = newHabitName.trim()))
+                            newHabitName = ""
+                            onHabitsChanged()
+                        }
+                    },
+                    modifier = Modifier.size(50.dp),
+                    shape = RoundedCornerShape(16.dp),
+                    colors = IconButtonDefaults.filledIconButtonColors(containerColor = SageAccent)
+                ) {
+                    Icon(Icons.Rounded.Add, contentDescription = "Adicionar hábito", tint = Color.White)
+                }
             }
         }
 
-        LazyColumn(
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-            contentPadding = PaddingValues(bottom = 24.dp)
-        ) {
-            items(habits, key = { it.id }) { habit ->
-                Card(
-                    shape = RoundedCornerShape(18.dp),
-                    colors = CardDefaults.cardColors(containerColor = CardWhite),
-                    border = BorderStroke(1.dp, SandBeige)
-                ) {
-                    Column(modifier = Modifier.padding(14.dp)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
+        items(habits, key = { it.id }) { habit ->
+            Card(
+                shape = RoundedCornerShape(18.dp),
+                colors = CardDefaults.cardColors(containerColor = CardWhite),
+                border = BorderStroke(1.dp, SandBeige)
+            ) {
+                Column(modifier = Modifier.padding(14.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = habit.name,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = TextDark,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text(
+                            text = "${habit.daysDone.count { it }}/7 dias",
+                            fontSize = 12.sp,
+                            color = SageAccent,
+                            fontWeight = FontWeight.Bold
+                        )
+                        IconButton(
+                            onClick = {
+                                habits.remove(habit)
+                                onHabitsChanged()
+                            },
+                            modifier = Modifier.size(28.dp)
                         ) {
-                            Text(
-                                text = habit.name,
-                                fontSize = 15.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = TextDark,
-                                modifier = Modifier.weight(1f)
+                            Icon(
+                                imageVector = Icons.Rounded.DeleteOutline,
+                                contentDescription = "Remover hábito",
+                                tint = TextMuted,
+                                modifier = Modifier.size(18.dp)
                             )
-                            Text(
-                                text = "${habit.daysDone.count { it }}/7 dias",
-                                fontSize = 12.sp,
-                                color = SageAccent,
-                                fontWeight = FontWeight.Bold
-                            )
-                            IconButton(
-                                onClick = {
-                                    habits.remove(habit)
-                                    onHabitsChanged()
-                                },
-                                modifier = Modifier.size(28.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.DeleteOutline,
-                                    contentDescription = "Remover hábito",
-                                    tint = TextMuted,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                            }
                         }
-                        Spacer(modifier = Modifier.height(10.dp))
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            daysOfWeek.forEachIndexed { index, dayLabel ->
-                                val completed = habit.daysDone[index]
-                                Box(
-                                    modifier = Modifier
-                                        .size(36.dp)
-                                        .clip(CircleShape)
-                                        .background(if (completed) SageAccent else SageLight)
-                                        .clickable {
-                                            habit.daysDone[index] = !completed
-                                            onHabitsChanged()
-                                        },
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Text(
-                                        text = dayLabel,
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = if (completed) Color.White else TextDark
-                                    )
-                                }
+                    }
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        daysOfWeek.forEachIndexed { index, dayLabel ->
+                            val completed = habit.daysDone[index]
+                            Box(
+                                modifier = Modifier
+                                    .size(36.dp)
+                                    .clip(CircleShape)
+                                    .background(if (completed) SageAccent else SageLight)
+                                    .clickable {
+                                        habit.daysDone[index] = !completed
+                                        onHabitsChanged()
+                                    },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = dayLabel,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (completed) Color.White else TextDark
+                                )
                             }
                         }
                     }
@@ -1208,7 +1471,7 @@ fun HabitTrackerSection(
     }
 }
 
-// ==================== DIÁRIO DE SENTIMENTOS ====================
+// ==================== DIÁRIO DE SENTIMENTOS COM ROLAGEM UNIFICADA ====================
 @Composable
 fun MoodDiarySection(
     selectedDate: LocalDate,
@@ -1226,149 +1489,145 @@ fun MoodDiarySection(
     var selectedMood by remember { mutableStateOf(moods[0]) }
     var reflectionText by remember { mutableStateOf("") }
 
-    Column(modifier = Modifier.fillMaxSize()) {
-        SectionBanner(
-            title = "Diário de Sentimentos",
-            subtitle = "Um espaço seguro para acolher suas emoções",
-            accentColor = Color(0xFFB8869B)
-        )
-
-        Card(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(vertical = 10.dp),
-            shape = RoundedCornerShape(18.dp),
-            colors = CardDefaults.cardColors(containerColor = CardWhite),
-            border = BorderStroke(1.dp, SandBeige)
-        ) {
-            Column(modifier = Modifier.padding(14.dp)) {
-                Text(
-                    text = "Como você está se sentindo hoje?",
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = TextDark
-                )
-                Spacer(modifier = Modifier.height(10.dp))
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    moods.forEach { mood ->
-                        val isSelected = selectedMood == mood
-                        Column(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(14.dp))
-                                .background(if (isSelected) RoseLight else BgCream)
-                                .border(
-                                    1.dp,
-                                    if (isSelected) RosePrimary else Color.Transparent,
-                                    RoundedCornerShape(14.dp)
-                                )
-                                .clickable { selectedMood = mood }
-                                .padding(horizontal = 12.dp, vertical = 8.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally
-                        ) {
-                            Text(text = mood.first, fontSize = 22.sp)
-                            Text(text = mood.second, fontSize = 11.sp, color = TextDark)
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+        contentPadding = PaddingValues(top = 4.dp, bottom = 28.dp)
+    ) {
+        // Cartão de registro rola junto com os registros salvos
+        item {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(18.dp),
+                colors = CardDefaults.cardColors(containerColor = CardWhite),
+                border = BorderStroke(1.dp, SandBeige)
+            ) {
+                Column(modifier = Modifier.padding(14.dp)) {
+                    Text(
+                        text = "Como você está se sentindo hoje?",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = TextDark
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        moods.forEach { mood ->
+                            val isSelected = selectedMood == mood
+                            Column(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(if (isSelected) RoseLight else BgCream)
+                                    .border(
+                                        1.dp,
+                                        if (isSelected) RosePrimary else Color.Transparent,
+                                        RoundedCornerShape(14.dp)
+                                    )
+                                    .clickable { selectedMood = mood }
+                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally
+                            ) {
+                                Text(text = mood.first, fontSize = 22.sp)
+                                Text(text = mood.second, fontSize = 11.sp, color = TextDark)
+                            }
                         }
                     }
-                }
-                Spacer(modifier = Modifier.height(10.dp))
-                OutlinedTextField(
-                    value = reflectionText,
-                    onValueChange = { reflectionText = it },
-                    placeholder = { Text("Escreva sobre o seu dia ou algo pelo qual é grata...", fontSize = 13.sp) },
-                    modifier = Modifier.fillMaxWidth(),
-                    minLines = 2,
-                    shape = RoundedCornerShape(14.dp),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = RosePrimary,
-                        unfocusedBorderColor = SandBeige
+                    Spacer(modifier = Modifier.height(10.dp))
+                    OutlinedTextField(
+                        value = reflectionText,
+                        onValueChange = { reflectionText = it },
+                        placeholder = {
+                            Text("Escreva sobre o seu dia ou algo pelo qual é grata...", fontSize = 13.sp)
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        minLines = 2,
+                        shape = RoundedCornerShape(14.dp),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = RosePrimary,
+                            unfocusedBorderColor = SandBeige
+                        )
                     )
-                )
-                Spacer(modifier = Modifier.height(8.dp))
-                Button(
-                    onClick = {
-                        if (reflectionText.isNotBlank()) {
-                            entries.add(
-                                0,
-                                MoodEntry(
-                                    date = selectedDate.format(DateTimeFormatter.ofPattern("dd/MM")),
-                                    moodEmoji = selectedMood.first,
-                                    moodLabel = selectedMood.second,
-                                    note = reflectionText.trim()
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Button(
+                        onClick = {
+                            if (reflectionText.isNotBlank()) {
+                                entries.add(
+                                    0,
+                                    MoodEntry(
+                                        date = selectedDate.format(DateTimeFormatter.ofPattern("dd/MM")),
+                                        moodEmoji = selectedMood.first,
+                                        moodLabel = selectedMood.second,
+                                        note = reflectionText.trim()
+                                    )
                                 )
-                            )
-                            reflectionText = ""
-                            onMoodsChanged()
-                        }
-                    },
-                    modifier = Modifier.align(Alignment.End),
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFB8869B)),
-                    shape = RoundedCornerShape(12.dp)
-                ) {
-                    Text("Salvar registro")
+                                reflectionText = ""
+                                onMoodsChanged()
+                            }
+                        },
+                        modifier = Modifier.align(Alignment.End),
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFB8869B)),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Text("Salvar registro")
+                    }
                 }
             }
         }
 
-        LazyColumn(
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-            contentPadding = PaddingValues(bottom = 24.dp)
-        ) {
-            items(entries, key = { it.id }) { entry ->
-                Card(
-                    shape = RoundedCornerShape(16.dp),
-                    colors = CardDefaults.cardColors(containerColor = CardWhite),
-                    border = BorderStroke(1.dp, SandBeige)
+        items(entries, key = { it.id }) { entry ->
+            Card(
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = CardWhite),
+                border = BorderStroke(1.dp, SandBeige)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                    verticalAlignment = Alignment.Top
                 ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(14.dp),
-                        verticalAlignment = Alignment.Top
-                    ) {
-                        Text(text = entry.moodEmoji, fontSize = 28.sp)
-                        Spacer(modifier = Modifier.width(12.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
+                    Text(text = entry.moodEmoji, fontSize = 28.sp)
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = entry.moodLabel,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 14.sp,
+                                color = TextDark
+                            )
+                            Row(verticalAlignment = Alignment.CenterVertically) {
                                 Text(
-                                    text = entry.moodLabel,
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 14.sp,
-                                    color = TextDark
+                                    text = entry.date,
+                                    fontSize = 12.sp,
+                                    color = TextMuted
                                 )
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Text(
-                                        text = entry.date,
-                                        fontSize = 12.sp,
-                                        color = TextMuted
+                                IconButton(
+                                    onClick = {
+                                        entries.remove(entry)
+                                        onMoodsChanged()
+                                    },
+                                    modifier = Modifier.size(24.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Rounded.Close,
+                                        contentDescription = "Excluir registro",
+                                        tint = TextMuted,
+                                        modifier = Modifier.size(16.dp)
                                     )
-                                    IconButton(
-                                        onClick = {
-                                            entries.remove(entry)
-                                            onMoodsChanged()
-                                        },
-                                        modifier = Modifier.size(24.dp)
-                                    ) {
-                                        Icon(
-                                            Icons.Rounded.Close,
-                                            contentDescription = "Excluir registro",
-                                            tint = TextMuted,
-                                            modifier = Modifier.size(16.dp)
-                                        )
-                                    }
                                 }
                             }
-                            Spacer(modifier = Modifier.height(4.dp))
-                            Text(text = entry.note, fontSize = 13.sp, color = TextDark)
                         }
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(text = entry.note, fontSize = 13.sp, color = TextDark)
                     }
                 }
             }
@@ -1376,7 +1635,7 @@ fun MoodDiarySection(
     }
 }
 
-// ==================== NOTAS RÁPIDAS ====================
+// ==================== NOTAS RÁPIDAS COM ROLAGEM UNIFICADA ====================
 @Composable
 fun NotesSection(
     notes: MutableList<NoteItem>,
@@ -1385,118 +1644,112 @@ fun NotesSection(
     var title by remember { mutableStateOf("") }
     var content by remember { mutableStateOf("") }
 
-    Column(modifier = Modifier.fillMaxSize()) {
-        SectionBanner(
-            title = "Notas & Lembretes",
-            subtitle = "Anote ideias soltas, listas rápidas e inspirações",
-            accentColor = Color(0xFF9C8E86)
-        )
-
-        Card(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(vertical = 10.dp),
-            shape = RoundedCornerShape(18.dp),
-            colors = CardDefaults.cardColors(containerColor = CardWhite),
-            border = BorderStroke(1.dp, SandBeige)
-        ) {
-            Column(modifier = Modifier.padding(14.dp)) {
-                OutlinedTextField(
-                    value = title,
-                    onValueChange = { title = it },
-                    placeholder = { Text("Título da nota...", fontSize = 13.sp) },
-                    modifier = Modifier.fillMaxWidth(),
-                    singleLine = true,
-                    shape = RoundedCornerShape(12.dp),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = RosePrimary,
-                        unfocusedBorderColor = SandBeige
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+        contentPadding = PaddingValues(top = 4.dp, bottom = 28.dp)
+    ) {
+        // Cartão de nova nota rola junto com as notas salvas
+        item {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(18.dp),
+                colors = CardDefaults.cardColors(containerColor = CardWhite),
+                border = BorderStroke(1.dp, SandBeige)
+            ) {
+                Column(modifier = Modifier.padding(14.dp)) {
+                    OutlinedTextField(
+                        value = title,
+                        onValueChange = { title = it },
+                        placeholder = { Text("Título da nota...", fontSize = 13.sp) },
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true,
+                        shape = RoundedCornerShape(12.dp),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = RosePrimary,
+                            unfocusedBorderColor = SandBeige
+                        )
                     )
-                )
-                Spacer(modifier = Modifier.height(8.dp))
-                OutlinedTextField(
-                    value = content,
-                    onValueChange = { content = it },
-                    placeholder = { Text("Escreva sua anotação...", fontSize = 13.sp) },
-                    modifier = Modifier.fillMaxWidth(),
-                    minLines = 2,
-                    shape = RoundedCornerShape(12.dp),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = RosePrimary,
-                        unfocusedBorderColor = SandBeige
+                    Spacer(modifier = Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = content,
+                        onValueChange = { content = it },
+                        placeholder = { Text("Escreva sua anotação...", fontSize = 13.sp) },
+                        modifier = Modifier.fillMaxWidth(),
+                        minLines = 2,
+                        shape = RoundedCornerShape(12.dp),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = RosePrimary,
+                            unfocusedBorderColor = SandBeige
+                        )
                     )
-                )
-                Spacer(modifier = Modifier.height(8.dp))
-                Button(
-                    onClick = {
-                        if (title.isNotBlank() || content.isNotBlank()) {
-                            notes.add(
-                                0,
-                                NoteItem(
-                                    title = title.ifBlank { "Nota rápida" },
-                                    content = content.trim(),
-                                    date = LocalDate.now().format(DateTimeFormatter.ofPattern("dd/MM"))
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Button(
+                        onClick = {
+                            if (title.isNotBlank() || content.isNotBlank()) {
+                                notes.add(
+                                    0,
+                                    NoteItem(
+                                        title = title.ifBlank { "Nota rápida" },
+                                        content = content.trim(),
+                                        date = LocalDate.now().format(DateTimeFormatter.ofPattern("dd/MM"))
+                                    )
                                 )
-                            )
-                            title = ""
-                            content = ""
-                            onNotesChanged()
-                        }
-                    },
-                    modifier = Modifier.align(Alignment.End),
-                    colors = ButtonDefaults.buttonColors(containerColor = RosePrimary),
-                    shape = RoundedCornerShape(12.dp)
-                ) {
-                    Text("Guardar nota")
+                                title = ""
+                                content = ""
+                                onNotesChanged()
+                            }
+                        },
+                        modifier = Modifier.align(Alignment.End),
+                        colors = ButtonDefaults.buttonColors(containerColor = RosePrimary),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Text("Guardar nota")
+                    }
                 }
             }
         }
 
-        LazyColumn(
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-            contentPadding = PaddingValues(bottom = 24.dp)
-        ) {
-            items(notes, key = { it.id }) { note ->
-                Card(
-                    shape = RoundedCornerShape(16.dp),
-                    colors = CardDefaults.cardColors(containerColor = CardWhite),
-                    border = BorderStroke(1.dp, SandBeige)
-                ) {
-                    Column(modifier = Modifier.padding(14.dp)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
+        items(notes, key = { it.id }) { note ->
+            Card(
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = CardWhite),
+                border = BorderStroke(1.dp, SandBeige)
+            ) {
+                Column(modifier = Modifier.padding(14.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = note.title,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 15.sp,
+                            color = TextDark,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        IconButton(
+                            onClick = {
+                                notes.remove(note)
+                                onNotesChanged()
+                            },
+                            modifier = Modifier.size(24.dp)
                         ) {
-                            Text(
-                                text = note.title,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 15.sp,
-                                color = TextDark,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f)
+                            Icon(
+                                Icons.Rounded.Close,
+                                contentDescription = "Excluir nota",
+                                tint = TextMuted,
+                                modifier = Modifier.size(16.dp)
                             )
-                            IconButton(
-                                onClick = {
-                                    notes.remove(note)
-                                    onNotesChanged()
-                                },
-                                modifier = Modifier.size(24.dp)
-                            ) {
-                                Icon(
-                                    Icons.Rounded.Close,
-                                    contentDescription = "Excluir nota",
-                                    tint = TextMuted,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                            }
                         }
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(text = note.content, fontSize = 13.sp, color = TextDark)
-                        Spacer(modifier = Modifier.height(6.dp))
-                        Text(text = note.date, fontSize = 11.sp, color = TextMuted)
                     }
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(text = note.content, fontSize = 13.sp, color = TextDark)
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(text = note.date, fontSize = 11.sp, color = TextMuted)
                 }
             }
         }
@@ -1534,37 +1787,5 @@ fun SectionBanner(title: String, subtitle: String, accentColor: Color) {
                 color = TextMuted
             )
         }
-    }
-}
-
-// ==================== INTEGRAÇÃO COM GOOGLE AGENDA ====================
-fun openGoogleCalendarEvent(
-    context: Context,
-    title: String,
-    description: String,
-    date: LocalDate
-) {
-    val startMillis = date.atTime(9, 0)
-        .atZone(ZoneId.systemDefault())
-        .toInstant()
-        .toEpochMilli()
-    val endMillis = startMillis + 60 * 60 * 1000
-
-    val intent = Intent(Intent.ACTION_INSERT).apply {
-        data = CalendarContract.Events.CONTENT_URI
-        putExtra(CalendarContract.Events.TITLE, title)
-        putExtra(CalendarContract.Events.DESCRIPTION, description)
-        putExtra(CalendarContract.EXTRA_EVENT_BEGIN_TIME, startMillis)
-        putExtra(CalendarContract.EXTRA_EVENT_END_TIME, endMillis)
-    }
-
-    try {
-        context.startActivity(intent)
-    } catch (e: Exception) {
-        Toast.makeText(
-            context,
-            "Não foi possível abrir o Google Agenda neste aparelho.",
-            Toast.LENGTH_SHORT
-        ).show()
     }
 }
