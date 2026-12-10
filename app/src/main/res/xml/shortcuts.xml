@@ -4,8 +4,8 @@
         android:shortcutId="shortcut_new_task"
         android:enabled="true"
         android:icon="@android:drawable/ic_input_add"
-        android:shortcutShortLabel="@string/shortcut_task_short"
-        android:shortcutLongLabel="@string/shortcut_task_long">
+        android:shortcutShortLabel="Nova Tarefa"
+        android:shortcutLongLabel="Adicionar tarefa para hoje">
         <intent
             android:action="android.intent.action.VIEW"
             android:targetPackage="com.example.plannerdigital"
@@ -18,8 +18,8 @@
         android:shortcutId="shortcut_diary"
         android:enabled="true"
         android:icon="@android:drawable/ic_menu_edit"
-        android:shortcutShortLabel="@string/shortcut_diary_short"
-        android:shortcutLongLabel="@string/shortcut_diary_long">
+        android:shortcutShortLabel="Escrever Diário"
+        android:shortcutLongLabel="Registrar momento no diário">
         <intent
             android:action="android.intent.action.VIEW"
             android:targetPackage="com.example.plannerdigital"
@@ -32,8 +32,8 @@
         android:shortcutId="shortcut_cycle"
         android:enabled="true"
         android:icon="@android:drawable/ic_menu_my_calendar"
-        android:shortcutShortLabel="@string/shortcut_cycle_short"
-        android:shortcutLongLabel="@string/shortcut_cycle_long">
+        android:shortcutShortLabel="Ciclo &amp; Mês"
+        android:shortcutLongLabel="Abrir calendário mensal e ciclo">
         <intent
             android:action="android.intent.action.VIEW"
             android:targetPackage="com.example.plannerdigital"
