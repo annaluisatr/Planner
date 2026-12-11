@@ -80,7 +80,7 @@ fun isMedicationScheduledForDate(med: MedicationReminderItem, targetDate: LocalD
 fun getMedicationDailyDoseTimes(med: MedicationReminderItem): List<String> {
     val type = MedicationScheduleType.fromCode(med.scheduleTypeCode)
     if (type != MedicationScheduleType.INTERVAL_HOURS) {
-        return listOf(String.format("%02d:%02d", med.hour, med.minute))
+        return listOf(String.format(Locale.US, "%02d:%02d", med.hour, med.minute))
     }
     val step = med.intervalHours.coerceIn(1, 24)
     val startTotalMin = med.hour * 60 + med.minute
@@ -90,7 +90,7 @@ fun getMedicationDailyDoseTimes(med: MedicationReminderItem): List<String> {
     while (safety < 24) {
         val h = (curMin / 60) % 24
         val m = curMin % 60
-        val label = String.format("%02d:%02d", h, m)
+        val label = String.format(Locale.US, "%02d:%02d", h, m)
         if (times.contains(label)) break
         times.add(label)
         curMin += step * 60
@@ -169,12 +169,13 @@ class PlannerReminderReceiver : BroadcastReceiver() {
             manager.createNotificationChannel(channel)
         }
 
+        val reqCode = reminderId.hashCode()
         val openAppIntent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
         val contentPendingIntent = PendingIntent.getActivity(
             context,
-            reminderId.toInt(),
+            reqCode,
             openAppIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
@@ -191,7 +192,7 @@ class PlannerReminderReceiver : BroadcastReceiver() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
             ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
         ) {
-            NotificationManagerCompat.from(context).notify(reminderId.toInt(), notification)
+            NotificationManagerCompat.from(context).notify(reqCode, notification)
         }
 
         if (isMedication) {
@@ -205,10 +206,14 @@ class PlannerReminderReceiver : BroadcastReceiver() {
 }
 
 object ReminderScheduler {
-    fun computeNextTrigger(med: MedicationReminderItem, now: LocalDateTime = LocalDateTime.now(), forceNext: Boolean = false): LocalDateTime? {
+    fun computeNextTrigger(
+        med: MedicationReminderItem,
+        now: LocalDateTime = LocalDateTime.now(),
+        forceNext: Boolean = false
+    ): LocalDateTime? {
         val type = MedicationScheduleType.fromCode(med.scheduleTypeCode)
         val parsedStart = runCatching { LocalDate.parse(med.startDateIso) }.getOrNull() ?: now.toLocalDate()
-        val threshold = if (forceNext) now.plusMinutes(1) else now
+        val threshold = if (forceNext) now.plusSeconds(65) else now
 
         if (type == MedicationScheduleType.INTERVAL_HOURS) {
             val stepHours = med.intervalHours.coerceIn(1, 24).toLong()
@@ -223,7 +228,6 @@ object ReminderScheduler {
             return candidate
         }
 
-        // DAILY, WEEKDAYS ou CYCLE_21_7
         for (offset in 0..60) {
             val d = now.toLocalDate().plusDays(offset.toLong())
             if (isMedicationScheduledForDate(med, d)) {
@@ -249,7 +253,7 @@ object ReminderScheduler {
         val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
         val triggerMillis = triggerTime.atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
 
-        val timeFormatted = String.format("%02d:%02d", triggerTime.hour, triggerTime.minute)
+        val timeFormatted = String.format(Locale.US, "%02d:%02d", triggerTime.hour, triggerTime.minute)
         val scheduleLabel = formatMedicationScheduleSummary(med)
         val msg = if (med.dosageOrNote.isNotBlank()) {
             "${med.dosageOrNote} • $scheduleLabel ($timeFormatted)"
@@ -268,7 +272,7 @@ object ReminderScheduler {
 
         val pendingIntent = PendingIntent.getBroadcast(
             context,
-            med.id.toInt(),
+            med.id.hashCode(),
             intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
@@ -312,14 +316,14 @@ object ReminderScheduler {
 
         val intent = Intent(context, PlannerReminderReceiver::class.java).apply {
             putExtra("title", title)
-            putExtra("message", "Lembrete agendado para ${String.format("%02d:%02d", hour, minute)}")
+            putExtra("message", "Lembrete agendado para ${String.format(Locale.US, "%02d:%02d", hour, minute)}")
             putExtra("isMedication", false)
             putExtra("reminderId", id)
         }
 
         val pendingIntent = PendingIntent.getBroadcast(
             context,
-            id.toInt(),
+            id.hashCode(),
             intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
@@ -348,7 +352,7 @@ object ReminderScheduler {
         val intent = Intent(context, PlannerReminderReceiver::class.java)
         val pendingIntent = PendingIntent.getBroadcast(
             context,
-            id.toInt(),
+            id.hashCode(),
             intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
@@ -483,7 +487,6 @@ object PlannerPdfExporter {
             canvas.drawLine(40f, y, 555f, y, linePaint)
             y += 24f
 
-            // Metas do mês
             val goals = storage.loadCheckList("monthly_goals_$monthPrefix", emptyList())
             canvas.drawText("1. Metas & Focos do Mês (${goals.size})", 40f, y, sectionPaint)
             y += 18f
@@ -500,7 +503,6 @@ object PlannerPdfExporter {
             }
             y += 12f
 
-            // Contas fixas
             ensureSpace(40f)
             val bills = storage.loadBills("monthly_bills_$monthPrefix", emptyList())
             val totalBills = bills.sumOf { it.amount }
@@ -531,7 +533,6 @@ object PlannerPdfExporter {
             }
             y += 12f
 
-            // Hábitos
             ensureSpace(40f)
             val daysInMonth = yearMonth.lengthOfMonth()
             canvas.drawText("3. Constância de Hábitos", 40f, y, sectionPaint)
@@ -550,7 +551,6 @@ object PlannerPdfExporter {
             }
             y += 12f
 
-            // Ciclo menstrual
             ensureSpace(40f)
             val monthPeriodCount = periodDays.count { it.startsWith(monthPrefix) }
             val monthLogs = cycleDayLogs.values.filter { it.isoDate.startsWith(monthPrefix) && it.hasAnyDetail() }
@@ -574,7 +574,6 @@ object PlannerPdfExporter {
             }
             y += 12f
 
-            // Páginas do diário no mês
             ensureSpace(40f)
             val monthDiaries = moodEntries.filter { it.isoDate.startsWith(monthPrefix) }.reversed()
             canvas.drawText("5. Registros do Diário no Mês (${monthDiaries.size})", 40f, y, sectionPaint)
@@ -865,9 +864,6 @@ class PlannerStorage(private val context: Context) {
         }
     }
 
-    /**
-     * Somente leitura: ideal para chamadas dentro de `remember` no Compose sem gravar no disco.
-     */
     fun previewTasksForDate(date: LocalDate, defaultToday: List<CheckItem> = emptyList()): List<CheckItem> {
         val key = "daily_tasks_$date"
         val existing = loadCheckList(key, defaultToday).toMutableList()
@@ -1026,7 +1022,6 @@ class PlannerStorage(private val context: Context) {
         val selectedIso = selectedDate.toString()
         val formattedSelectedDay = selectedDate.format(DateTimeFormatter.ofPattern("dd/MM"))
 
-        // 0. Hábitos do dia
         habits.filter { it.name.lowercase().contains(q) }.forEach { habit ->
             val isDoneToday = habit.completedDates.contains(selectedIso)
             results.add(
@@ -1041,7 +1036,6 @@ class PlannerStorage(private val context: Context) {
             )
         }
 
-        // 1. Tarefas com data salvas (inclui subtarefas)
         val allTaskKeys = prefs.all.keys.filter { it.startsWith("daily_tasks_") }.sortedDescending()
         allTaskKeys.forEach { key ->
             val dateStr = key.removePrefix("daily_tasks_")
@@ -1064,7 +1058,6 @@ class PlannerStorage(private val context: Context) {
             }
         }
 
-        // 2. Tarefas sem data
         undatedTasks.filter {
             it.text.lowercase().contains(q) || it.subtasks.any { s -> s.text.lowercase().contains(q) }
         }.forEach {
@@ -1079,7 +1072,6 @@ class PlannerStorage(private val context: Context) {
             )
         }
 
-        // 3. Diário
         moodEntries.filter {
             it.title.lowercase().contains(q) || it.note.lowercase().contains(q) || it.moodLabel.lowercase().contains(q)
         }.forEach { entry ->
@@ -1096,7 +1088,6 @@ class PlannerStorage(private val context: Context) {
             )
         }
 
-        // 4. Notas
         notesList.filter {
             it.title.lowercase().contains(q) || it.content.lowercase().contains(q) || it.category.lowercase().contains(q)
         }.forEach { note ->
@@ -1111,7 +1102,6 @@ class PlannerStorage(private val context: Context) {
             )
         }
 
-        // 5. Compras
         shoppingList.filter { it.text.lowercase().contains(q) || it.tag.lowercase().contains(q) }.forEach { item ->
             results.add(
                 GlobalSearchResult(
@@ -1124,7 +1114,6 @@ class PlannerStorage(private val context: Context) {
             )
         }
 
-        // 6. Rotina da Casa & Trabalho
         homeRoutines.filter {
             it.text.lowercase().contains(q) || it.subtasks.any { s -> s.text.lowercase().contains(q) }
         }.forEach {
@@ -1152,7 +1141,6 @@ class PlannerStorage(private val context: Context) {
             )
         }
 
-        // 7. Medicações
         medications.filter { it.name.lowercase().contains(q) || it.dosageOrNote.lowercase().contains(q) }.forEach { med ->
             results.add(
                 GlobalSearchResult(
@@ -1273,9 +1261,11 @@ class PlannerStorage(private val context: Context) {
                 }
             }
 
+            val photosDir = DiaryPhotoStorage.getPhotosDir(context)
+            photosDir.listFiles()?.forEach { oldFile -> runCatching { oldFile.delete() } }
+
             val photosObj = root.optJSONObject("diaryPhotosBase64")
             if (photosObj != null) {
-                val photosDir = DiaryPhotoStorage.getPhotosDir(context)
                 val pKeys = photosObj.keys()
                 while (pKeys.hasNext()) {
                     val fileName = pKeys.next()
@@ -1600,8 +1590,8 @@ class PlannerStorage(private val context: Context) {
                         italic = sObj.optBoolean("italic", false),
                         underline = sObj.optBoolean("underline", false),
                         strikethrough = sObj.optBoolean("strikethrough", false),
-                        textColorArgb = if (sObj.has("textColorArgb")) sObj.getInt("textColorArgb") else null,
-                        highlightColorArgb = if (sObj.has("highlightColorArgb")) sObj.getInt("highlightColorArgb") else null
+                        textColorArgb = if (sObj.has("textColorArgb")) sObj.optLong("textColorArgb").toInt() else null,
+                        highlightColorArgb = if (sObj.has("highlightColorArgb")) sObj.optLong("highlightColorArgb").toInt() else null
                     )
                 }
                 val photosJson = obj.optJSONArray("photoPaths") ?: JSONArray()
@@ -1616,7 +1606,7 @@ class PlannerStorage(private val context: Context) {
                     note = obj.getString("note"),
                     spans = parsedSpans,
                     photoPaths = parsedPhotos,
-                    cardBgArgb = obj.optInt("cardBgArgb", 0xFFFFFFFF.toInt())
+                    cardBgArgb = obj.optLong("cardBgArgb", 0xFFFFFFFFL).toInt()
                 )
             }
         } catch (_: Exception) {
