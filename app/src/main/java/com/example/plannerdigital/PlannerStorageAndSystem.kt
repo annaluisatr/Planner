@@ -878,6 +878,19 @@ class PlannerStorage(private val context: Context) {
         saveRecurringRules(updated)
     }
 
+        fun deleteDailyTaskWithRecurrence(task: CheckItem, date: LocalDate) {
+        val key = "daily_tasks_$date"
+        val current = loadCheckList(key, emptyList()).toMutableList()
+        current.removeAll { it.id == task.id }
+        saveCheckList(key, current)
+        ReminderScheduler.cancelReminder(context, task.id)
+
+        if (task.recurringRuleId != null) {
+            excludeDateFromRecurringRule(task.recurringRuleId, date)
+        }
+    }
+
+
     private fun ruleAppliesToDate(rule: RecurringTaskRule, date: LocalDate): Boolean {
         if (rule.isPaused) return false
         if (rule.excludedDatesIso.contains(date.toString())) return false
