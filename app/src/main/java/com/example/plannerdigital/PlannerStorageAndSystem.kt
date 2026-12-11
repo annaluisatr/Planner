@@ -17,6 +17,8 @@ import android.graphics.Typeface
 import android.graphics.pdf.PdfDocument
 import android.net.Uri
 import android.os.Build
+import android.provider.Settings
+import java.time.temporal.ChronoUnit
 import android.util.Base64
 import android.widget.Toast
 import androidx.biometric.BiometricManager
@@ -193,6 +195,21 @@ object ReminderScheduler {
         )
 
         scheduleExactSafe(alarmManager, triggerMillis, pendingIntent)
+    }
+    fun canScheduleExactAlarms(context: Context): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return true
+        val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+        return alarmManager.canScheduleExactAlarms()
+    }
+
+    fun openExactAlarmSettings(context: Context) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val intent = Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM).apply {
+                data = Uri.parse("package:${context.packageName}")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            runCatching { context.startActivity(intent) }
+        }
     }
 
     fun cancelReminder(context: Context, id: Long) {
@@ -595,16 +612,39 @@ fun calculateAutomaticCycleLength(periodDays: List<String>, fallbackLength: Int 
         .mapNotNull { runCatching { LocalDate.parse(it) }.getOrNull() }
         .distinct()
         .sorted()
+    if (sortedDates.size < 2) return fallbackLength to false
 
     val cycleStarts = sortedDates.filter { d -> !sortedDates.contains(d.minusDays(1)) }
     if (cycleStarts.size < 2) return fallbackLength to false
 
     val intervals = cycleStarts
-        .zipWithNext { startA, startB -> ChronoUnit.DAYS.between(startA, startB).toInt() }
-        .filter { it in 18..55 }
+        .zipWithNext { a, b -> ChronoUnit.DAYS.between(a, b).toInt() }
+        .filter { it in 20..45 }
 
-    return if (intervals.isEmpty()) fallbackLength to false else Math.round(intervals.average()).toInt() to true
+    return if (intervals.isNotEmpty()) {
+        intervals.average().toInt().coerceIn(21, 40) to true
+    } else {
+        fallbackLength to false
+    }
 }
+
+fun calculateCycleDayForDate(
+    targetDate: LocalDate,
+    periodDays: List<String>,
+    cycleLength: Int
+): Int? {
+    val sortedDates = periodDays
+        .mapNotNull { runCatching { LocalDate.parse(it) }.getOrNull() }
+        .distinct()
+        .sorted()
+    if (sortedDates.isEmpty()) return null
+
+    val cycleStarts = sortedDates.filter { d -> !sortedDates.contains(d.minusDays(1)) }
+    val lastStartBeforeOrOn = cycleStarts.lastOrNull { !it.isAfter(targetDate) } ?: return null
+    val diff = ChronoUnit.DAYS.between(lastStartBeforeOrOn, targetDate).toInt() + 1
+    return if (diff in 1..(cycleLength + 14)) diff else null
+}
+
 
 // ==================== PERSISTÊNCIA LOCAL + BUSCA + RECORRÊNCIA ====================
 class PlannerStorage(private val context: Context) {
@@ -616,7 +656,7 @@ class PlannerStorage(private val context: Context) {
         prefs.edit().putBoolean("biometric_lock_enabled", enabled).apply()
     }
 
-    fun saveRecurringRules(rules: List<RecurringTaskRule>) {
+        fun saveRecurringRules(rules: List<RecurringTaskRule>) {
         val arr = JSONArray()
         rules.forEach { r ->
             arr.put(
@@ -625,6 +665,7 @@ class PlannerStorage(private val context: Context) {
                     put("text", r.text)
                     put("recurrence", r.recurrence.code)
                     put("startDateIso", r.startDateIso)
+                    put("isPaused", r.isPaused)
                 }
             )
         }
@@ -641,7 +682,8 @@ class PlannerStorage(private val context: Context) {
                     id = obj.optLong("id", System.nanoTime() + i),
                     text = obj.getString("text"),
                     recurrence = TaskRecurrence.fromCode(obj.optString("recurrence", "")),
-                    startDateIso = obj.optString("startDateIso", LocalDate.now().toString())
+                    startDateIso = obj.optString("startDateIso", LocalDate.now().toString()),
+                    isPaused = obj.optBoolean("isPaused", false)
                 )
             }
         } catch (_: Exception) {
@@ -652,7 +694,7 @@ class PlannerStorage(private val context: Context) {
     fun getTasksForDateWithRecurrence(date: LocalDate, defaultToday: List<CheckItem>): List<CheckItem> {
         val key = "daily_tasks_$date"
         val existing = loadCheckList(key, defaultToday).toMutableList()
-        val rules = loadRecurringRules()
+        val rules = loadRecurringRules().filter { !it.isPaused }
         var modified = false
 
         rules.forEach { rule ->
@@ -681,6 +723,50 @@ class PlannerStorage(private val context: Context) {
             saveCheckList(key, existing)
         }
         return existing
+    }
+
+    fun getPastPendingTasks(beforeDate: LocalDate, lookbackDays: Long = 30): List<PastPendingTask> {
+        val startLimit = beforeDate.minusDays(lookbackDays)
+        val result = mutableListOf<PastPendingTask>()
+
+        prefs.all.keys
+            .filter { it.startsWith("daily_tasks_") }
+            .forEach { key ->
+                val datePart = key.removePrefix("daily_tasks_")
+                val d = runCatching { LocalDate.parse(datePart) }.getOrNull() ?: return@forEach
+                if (d.isBefore(beforeDate) && !d.isBefore(startLimit)) {
+                    val tasks = loadCheckList(key, emptyList())
+                    tasks.filter { !it.isDone && it.recurrenceCode.isEmpty() }.forEach { pending ->
+                        result.add(PastPendingTask(sourceDate = d, item = pending))
+                    }
+                }
+            }
+
+        return result.sortedByDescending { it.sourceDate }
+    }
+
+    fun migratePendingTasksToDate(tasksToMove: List<PastPendingTask>, targetDate: LocalDate): Int {
+        if (tasksToMove.isEmpty()) return 0
+        val targetKey = "daily_tasks_$targetDate"
+        val targetList = loadCheckList(targetKey, emptyList()).toMutableList()
+        var movedCount = 0
+
+        val bySource = tasksToMove.groupBy { it.sourceDate }
+        bySource.forEach { (srcDate, entries) ->
+            val srcKey = "daily_tasks_$srcDate"
+            val srcList = loadCheckList(srcKey, emptyList()).toMutableList()
+            entries.forEach { entry ->
+                srcList.removeAll { it.id == entry.item.id }
+                if (targetList.none { it.text.equals(entry.item.text, ignoreCase = true) && !it.isDone }) {
+                    targetList.add(0, entry.item.copy(id = System.nanoTime() + movedCount, reminderTime = ""))
+                    movedCount++
+                }
+            }
+            saveCheckList(srcKey, srcList)
+        }
+
+        saveCheckList(targetKey, targetList)
+        return movedCount
     }
 
     fun searchAll(
@@ -981,7 +1067,7 @@ class PlannerStorage(private val context: Context) {
         }
     }
 
-    fun saveCheckList(key: String, list: List<CheckItem>) {
+        fun saveCheckList(key: String, list: List<CheckItem>) {
         val array = JSONArray()
         list.forEach { item ->
             val obj = JSONObject().apply {
@@ -991,6 +1077,7 @@ class PlannerStorage(private val context: Context) {
                 put("tag", item.tag)
                 put("reminderTime", item.reminderTime)
                 put("recurrenceCode", item.recurrenceCode)
+                put("priority", item.priority)
             }
             array.put(obj)
         }
@@ -1009,13 +1096,15 @@ class PlannerStorage(private val context: Context) {
                     isDone = obj.optBoolean("isDone", false),
                     tag = obj.optString("tag", ""),
                     reminderTime = obj.optString("reminderTime", ""),
-                    recurrenceCode = obj.optString("recurrenceCode", "")
+                    recurrenceCode = obj.optString("recurrenceCode", ""),
+                    priority = obj.optInt("priority", 0)
                 )
             }
         } catch (_: Exception) {
             defaultItems
         }
     }
+
 
     fun saveMedications(list: List<MedicationReminderItem>) {
         val array = JSONArray()
