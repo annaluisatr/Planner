@@ -18,7 +18,6 @@ import android.graphics.pdf.PdfDocument
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
-import java.time.temporal.ChronoUnit
 import android.util.Base64
 import android.widget.Toast
 import androidx.biometric.BiometricManager
@@ -49,8 +48,73 @@ import java.time.YearMonth
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.time.format.TextStyle
-
+import java.time.temporal.ChronoUnit
 import java.util.Locale
+
+// ==================== HELPERS DE AGENDAMENTO DE MEDICAÇÃO ====================
+fun isMedicationScheduledForDate(med: MedicationReminderItem, targetDate: LocalDate): Boolean {
+    val startDate = runCatching { LocalDate.parse(med.startDateIso) }.getOrNull() ?: LocalDate.now()
+    if (targetDate.isBefore(startDate)) return false
+
+    return when (MedicationScheduleType.fromCode(med.scheduleTypeCode)) {
+        MedicationScheduleType.DAILY,
+        MedicationScheduleType.INTERVAL_HOURS -> true
+
+        MedicationScheduleType.WEEKDAYS -> {
+            val days = med.selectedDaysOfWeek.ifEmpty { listOf(1, 2, 3, 4, 5, 6, 7) }
+            days.contains(targetDate.dayOfWeek.value)
+        }
+
+        MedicationScheduleType.CYCLE_21_7 -> {
+            val active = med.cycleActiveDays.coerceAtLeast(1)
+            val pause = med.cyclePauseDays.coerceAtLeast(0)
+            val totalCycle = active + pause
+            val diffDays = ChronoUnit.DAYS.between(startDate, targetDate).toInt()
+            val posInCycle = Math.floorMod(diffDays, totalCycle)
+            posInCycle < active
+        }
+    }
+}
+
+fun formatMedicationScheduleSummary(med: MedicationReminderItem): String {
+    return when (MedicationScheduleType.fromCode(med.scheduleTypeCode)) {
+        MedicationScheduleType.DAILY -> "Todos os dias"
+        MedicationScheduleType.WEEKDAYS -> {
+            val labels = mapOf(
+                1 to "Seg", 2 to "Ter", 3 to "Qua", 4 to "Qui",
+                5 to "Sex", 6 to "Sáb", 7 to "Dom"
+            )
+            val sorted = med.selectedDaysOfWeek.distinct().sorted()
+            if (sorted.size == 7) "Todos os dias"
+            else if (sorted.isEmpty()) "Dias selecionados"
+            else sorted.mapNotNull { labels[it] }.joinToString(", ")
+        }
+        MedicationScheduleType.INTERVAL_HOURS -> "A cada ${med.intervalHours.coerceIn(1, 24)}h"
+        MedicationScheduleType.CYCLE_21_7 -> "Ciclo ${med.cycleActiveDays}d + ${med.cyclePauseDays}d pausa"
+    }
+}
+
+fun formatMedicationDailyTimes(med: MedicationReminderItem): String {
+    val type = MedicationScheduleType.fromCode(med.scheduleTypeCode)
+    if (type != MedicationScheduleType.INTERVAL_HOURS) {
+        return String.format("%02d:%02d", med.hour, med.minute)
+    }
+    val step = med.intervalHours.coerceIn(1, 24)
+    val startTotalMin = med.hour * 60 + med.minute
+    val times = mutableListOf<String>()
+    var curMin = startTotalMin
+    var safety = 0
+    while (safety < 24) {
+        val h = (curMin / 60) % 24
+        val m = curMin % 60
+        val label = String.format("%02d:%02d", h, m)
+        if (times.contains(label)) break
+        times.add(label)
+        curMin += step * 60
+        safety++
+    }
+    return times.joinToString(" • ")
+}
 
 // ==================== RECEPTOR DE REINICIALIZAÇÃO (BOOT_COMPLETED) ====================
 class BootCompletedReceiver : BroadcastReceiver() {
@@ -73,8 +137,6 @@ class PlannerReminderReceiver : BroadcastReceiver() {
         val message = intent.getStringExtra("message") ?: "Você tem um compromisso agendado."
         val isMedication = intent.getBooleanExtra("isMedication", false)
         val reminderId = intent.getLongExtra("reminderId", System.currentTimeMillis())
-        val hour = intent.getIntExtra("hour", -1)
-        val minute = intent.getIntExtra("minute", -1)
 
         val channelId = "planner_reminders_channel"
         val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -116,21 +178,90 @@ class PlannerReminderReceiver : BroadcastReceiver() {
             NotificationManagerCompat.from(context).notify(reminderId.toInt(), notification)
         }
 
-        if (isMedication && hour in 0..23 && minute in 0..59) {
-            ReminderScheduler.scheduleDailyMedication(
-                context = context,
-                id = reminderId,
-                title = title,
-                notes = message,
-                hour = hour,
-                minute = minute,
-                forceTomorrow = true
-            )
+        if (isMedication) {
+            val storage = PlannerStorage(context)
+            val med = storage.loadMedications(emptyList()).find { it.id == reminderId }
+            if (med != null && med.isActive) {
+                ReminderScheduler.scheduleMedication(context = context, med = med, forceNextOccurrence = true)
+            }
         }
     }
 }
 
 object ReminderScheduler {
+    fun computeNextTrigger(med: MedicationReminderItem, now: LocalDateTime = LocalDateTime.now(), forceNext: Boolean = false): LocalDateTime? {
+        val type = MedicationScheduleType.fromCode(med.scheduleTypeCode)
+        val startDate = runCatching { LocalDate.parse(med.startDateIso) }.getOrNull() ?: now.toLocalDate()
+        val threshold = if (forceNext) now.plusMinutes(1) else now
+
+        if (type == MedicationScheduleType.INTERVAL_HOURS) {
+            val stepHours = med.intervalHours.coerceIn(1, 24).toLong()
+            var candidate = LocalDateTime.of(startDate, LocalTime.of(med.hour, med.minute))
+            if (!candidate.isAfter(threshold)) {
+                val diffHours = ChronoUnit.HOURS.between(candidate, threshold)
+                val stepsToAdd = (diffHours / stepHours) + 1
+                candidate = candidate.plusHours(stepsToAdd * stepHours)
+                while (!candidate.isAfter(threshold)) {
+                    candidate = candidate.plusHours(stepHours)
+                }
+            }
+            return candidate
+        }
+
+        // DAILY, WEEKDAYS ou CYCLE_21_7
+        for (offset in 0..60) {
+            val d = now.toLocalDate().plusDays(offset.toLong())
+            if (isMedicationScheduledForDate(med, d)) {
+                val candidate = LocalDateTime.of(d, LocalTime.of(med.hour, med.minute))
+                if (candidate.isAfter(threshold)) {
+                    return candidate
+                }
+            }
+        }
+        return null
+    }
+
+    fun scheduleMedication(
+        context: Context,
+        med: MedicationReminderItem,
+        forceNextOccurrence: Boolean = false
+    ) {
+        if (!med.isActive) {
+            cancelReminder(context, med.id)
+            return
+        }
+        val triggerTime = computeNextTrigger(med, LocalDateTime.now(), forceNextOccurrence) ?: return
+        val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+        val triggerMillis = triggerTime.atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
+
+        val timeFormatted = String.format("%02d:%02d", triggerTime.hour, triggerTime.minute)
+        val scheduleLabel = formatMedicationScheduleSummary(med)
+        val msg = if (med.dosageOrNote.isNotBlank()) {
+            "${med.dosageOrNote} • $scheduleLabel ($timeFormatted)"
+        } else {
+            "Horário programado ($timeFormatted) • $scheduleLabel"
+        }
+
+        val intent = Intent(context, PlannerReminderReceiver::class.java).apply {
+            putExtra("title", med.name)
+            putExtra("message", msg)
+            putExtra("isMedication", true)
+            putExtra("reminderId", med.id)
+            putExtra("hour", triggerTime.hour)
+            putExtra("minute", triggerTime.minute)
+        }
+
+        val pendingIntent = PendingIntent.getBroadcast(
+            context,
+            med.id.toInt(),
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        scheduleExactSafe(alarmManager, triggerMillis, pendingIntent)
+    }
+
+    // Mantido para compatibilidade caso seja chamado com assinatura antiga
     fun scheduleDailyMedication(
         context: Context,
         id: Long,
@@ -140,30 +271,15 @@ object ReminderScheduler {
         minute: Int,
         forceTomorrow: Boolean = false
     ) {
-        val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
-        var triggerTime = LocalDateTime.of(LocalDate.now(), LocalTime.of(hour, minute))
-        if (forceTomorrow || !triggerTime.isAfter(LocalDateTime.now())) {
-            triggerTime = triggerTime.plusDays(1)
-        }
-        val triggerMillis = triggerTime.atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
-
-        val intent = Intent(context, PlannerReminderReceiver::class.java).apply {
-            putExtra("title", title)
-            putExtra("message", notes.ifBlank { "Horário programado (${String.format("%02d:%02d", hour, minute)})" })
-            putExtra("isMedication", true)
-            putExtra("reminderId", id)
-            putExtra("hour", hour)
-            putExtra("minute", minute)
-        }
-
-        val pendingIntent = PendingIntent.getBroadcast(
-            context,
-            id.toInt(),
-            intent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        val tempMed = MedicationReminderItem(
+            id = id,
+            name = title,
+            dosageOrNote = notes,
+            hour = hour,
+            minute = minute,
+            isActive = true
         )
-
-        scheduleExactSafe(alarmManager, triggerMillis, pendingIntent)
+        scheduleMedication(context, tempMed, forceTomorrow)
     }
 
     fun scheduleOneTimeTask(
@@ -196,6 +312,7 @@ object ReminderScheduler {
 
         scheduleExactSafe(alarmManager, triggerMillis, pendingIntent)
     }
+
     fun canScheduleExactAlarms(context: Context): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return true
         val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
@@ -645,7 +762,6 @@ fun calculateCycleDayForDate(
     return if (diff in 1..(cycleLength + 14)) diff else null
 }
 
-
 // ==================== PERSISTÊNCIA LOCAL + BUSCA + RECORRÊNCIA ====================
 class PlannerStorage(private val context: Context) {
     private val prefs = context.getSharedPreferences("planner_digital_prefs", Context.MODE_PRIVATE)
@@ -656,7 +772,7 @@ class PlannerStorage(private val context: Context) {
         prefs.edit().putBoolean("biometric_lock_enabled", enabled).apply()
     }
 
-        fun saveRecurringRules(rules: List<RecurringTaskRule>) {
+    fun saveRecurringRules(rules: List<RecurringTaskRule>) {
         val arr = JSONArray()
         rules.forEach { r ->
             arr.put(
@@ -723,6 +839,38 @@ class PlannerStorage(private val context: Context) {
             saveCheckList(key, existing)
         }
         return existing
+    }
+
+    fun moveTaskBetweenDates(task: CheckItem, sourceDate: LocalDate, targetDate: LocalDate) {
+        if (sourceDate == targetDate) return
+        val srcKey = "daily_tasks_$sourceDate"
+        val dstKey = "daily_tasks_$targetDate"
+
+        val srcList = loadCheckList(srcKey, emptyList()).toMutableList()
+        srcList.removeAll { it.id == task.id }
+        saveCheckList(srcKey, srcList)
+
+        val dstList = loadCheckList(dstKey, emptyList()).toMutableList()
+        val movedTask = task.copy(id = System.nanoTime())
+        dstList.add(movedTask)
+        saveCheckList(dstKey, dstList)
+
+        ReminderScheduler.cancelReminder(context, task.id)
+        if (!movedTask.isDone && movedTask.reminderTime.contains(":")) {
+            val parts = movedTask.reminderTime.split(":")
+            val h = parts.getOrNull(0)?.toIntOrNull()
+            val m = parts.getOrNull(1)?.toIntOrNull()
+            if (h != null && m != null) {
+                ReminderScheduler.scheduleOneTimeTask(
+                    context = context,
+                    id = movedTask.id,
+                    title = movedTask.text,
+                    date = targetDate,
+                    hour = h,
+                    minute = m
+                )
+            }
+        }
     }
 
     fun getPastPendingTasks(beforeDate: LocalDate, lookbackDays: Long = 30): List<PastPendingTask> {
@@ -802,13 +950,14 @@ class PlannerStorage(private val context: Context) {
             )
         }
 
-        // 1. Tarefas com data salvas
+        // 1. Tarefas com data salvas (inclui subtarefas)
         prefs.all.keys.filter { it.startsWith("daily_tasks_") }.sortedDescending().forEach { key ->
             val dateStr = key.removePrefix("daily_tasks_")
             val parsedDate = runCatching { LocalDate.parse(dateStr) }.getOrNull()
             val formattedDay = parsedDate?.format(DateTimeFormatter.ofPattern("dd/MM/yyyy")) ?: dateStr
             loadCheckList(key, emptyList()).forEach { item ->
-                if (item.text.lowercase().contains(q)) {
+                val subMatch = item.subtasks.any { it.text.lowercase().contains(q) }
+                if (item.text.lowercase().contains(q) || subMatch) {
                     results.add(
                         GlobalSearchResult(
                             categoryLabel = "Tarefa ($formattedDay)",
@@ -824,7 +973,9 @@ class PlannerStorage(private val context: Context) {
         }
 
         // 2. Tarefas sem data
-        undatedTasks.filter { it.text.lowercase().contains(q) }.forEach {
+        undatedTasks.filter {
+            it.text.lowercase().contains(q) || it.subtasks.any { s -> s.text.lowercase().contains(q) }
+        }.forEach {
             results.add(
                 GlobalSearchResult(
                     categoryLabel = "Sem data",
@@ -882,7 +1033,9 @@ class PlannerStorage(private val context: Context) {
         }
 
         // 6. Rotina da Casa & Trabalho
-        homeRoutines.filter { it.text.lowercase().contains(q) }.forEach {
+        homeRoutines.filter {
+            it.text.lowercase().contains(q) || it.subtasks.any { s -> s.text.lowercase().contains(q) }
+        }.forEach {
             results.add(
                 GlobalSearchResult(
                     categoryLabel = "Rotina da Casa",
@@ -893,7 +1046,9 @@ class PlannerStorage(private val context: Context) {
                 )
             )
         }
-        workTasks.filter { it.text.lowercase().contains(q) }.forEach {
+        workTasks.filter {
+            it.text.lowercase().contains(q) || it.subtasks.any { s -> s.text.lowercase().contains(q) }
+        }.forEach {
             results.add(
                 GlobalSearchResult(
                     categoryLabel = "Trabalho",
@@ -909,9 +1064,9 @@ class PlannerStorage(private val context: Context) {
         medications.filter { it.name.lowercase().contains(q) || it.dosageOrNote.lowercase().contains(q) }.forEach { med ->
             results.add(
                 GlobalSearchResult(
-                    categoryLabel = "Medicação (${String.format("%02d:%02d", med.hour, med.minute)})",
+                    categoryLabel = "Medicação (${formatMedicationDailyTimes(med)})",
                     title = med.name,
-                    subtitle = med.dosageOrNote,
+                    subtitle = "${formatMedicationScheduleSummary(med)} ${med.dosageOrNote}".trim(),
                     badgeColor = MedTeal,
                     targetSection = PlannerSection.LEMBRETES
                 )
@@ -924,13 +1079,9 @@ class PlannerStorage(private val context: Context) {
     fun rescheduleAllActiveReminders() {
         val meds = loadMedications(emptyList())
         meds.filter { it.isActive }.forEach { med ->
-            ReminderScheduler.scheduleDailyMedication(
+            ReminderScheduler.scheduleMedication(
                 context = context,
-                id = med.id,
-                title = med.name,
-                notes = med.dosageOrNote,
-                hour = med.hour,
-                minute = med.minute
+                med = med
             )
         }
 
@@ -964,7 +1115,7 @@ class PlannerStorage(private val context: Context) {
     fun exportAllToJson(): String {
         val root = JSONObject()
         root.put("app", "MeuPlanner")
-        root.put("version", 3)
+        root.put("version", 4)
         root.put("exportedAt", LocalDateTime.now().toString())
 
         val stringsObj = JSONObject()
@@ -1067,9 +1218,19 @@ class PlannerStorage(private val context: Context) {
         }
     }
 
-        fun saveCheckList(key: String, list: List<CheckItem>) {
+    fun saveCheckList(key: String, list: List<CheckItem>) {
         val array = JSONArray()
         list.forEach { item ->
+            val subArr = JSONArray()
+            item.subtasks.forEach { sub ->
+                subArr.put(
+                    JSONObject().apply {
+                        put("id", sub.id)
+                        put("text", sub.text)
+                        put("isDone", sub.isDone)
+                    }
+                )
+            }
             val obj = JSONObject().apply {
                 put("id", item.id)
                 put("text", item.text)
@@ -1078,6 +1239,7 @@ class PlannerStorage(private val context: Context) {
                 put("reminderTime", item.reminderTime)
                 put("recurrenceCode", item.recurrenceCode)
                 put("priority", item.priority)
+                put("subtasks", subArr)
             }
             array.put(obj)
         }
@@ -1090,6 +1252,15 @@ class PlannerStorage(private val context: Context) {
             val array = JSONArray(raw)
             List(array.length()) { i ->
                 val obj = array.getJSONObject(i)
+                val subJson = obj.optJSONArray("subtasks") ?: JSONArray()
+                val parsedSubs = List(subJson.length()) { sIdx ->
+                    val sObj = subJson.getJSONObject(sIdx)
+                    SubTaskItem(
+                        id = sObj.optLong("id", System.nanoTime() + sIdx),
+                        text = sObj.getString("text"),
+                        isDone = sObj.optBoolean("isDone", false)
+                    )
+                }
                 CheckItem(
                     id = obj.optLong("id", System.nanoTime() + i),
                     text = obj.getString("text"),
@@ -1097,7 +1268,8 @@ class PlannerStorage(private val context: Context) {
                     tag = obj.optString("tag", ""),
                     reminderTime = obj.optString("reminderTime", ""),
                     recurrenceCode = obj.optString("recurrenceCode", ""),
-                    priority = obj.optInt("priority", 0)
+                    priority = obj.optInt("priority", 0),
+                    subtasks = parsedSubs
                 )
             }
         } catch (_: Exception) {
@@ -1105,12 +1277,13 @@ class PlannerStorage(private val context: Context) {
         }
     }
 
-
     fun saveMedications(list: List<MedicationReminderItem>) {
         val array = JSONArray()
         list.forEach { med ->
             val takenArr = JSONArray()
             med.takenDates.forEach { takenArr.put(it) }
+            val daysArr = JSONArray()
+            med.selectedDaysOfWeek.forEach { daysArr.put(it) }
             val obj = JSONObject().apply {
                 put("id", med.id)
                 put("name", med.name)
@@ -1119,6 +1292,12 @@ class PlannerStorage(private val context: Context) {
                 put("minute", med.minute)
                 put("isActive", med.isActive)
                 put("takenDates", takenArr)
+                put("scheduleTypeCode", med.scheduleTypeCode)
+                put("selectedDaysOfWeek", daysArr)
+                put("intervalHours", med.intervalHours)
+                put("cycleActiveDays", med.cycleActiveDays)
+                put("cyclePauseDays", med.cyclePauseDays)
+                put("startDateIso", med.startDateIso)
             }
             array.put(obj)
         }
@@ -1134,6 +1313,14 @@ class PlannerStorage(private val context: Context) {
                 val takenJson = obj.optJSONArray("takenDates") ?: JSONArray()
                 val takenState = mutableStateListOf<String>()
                 for (t in 0 until takenJson.length()) takenState.add(takenJson.getString(t))
+
+                val daysJson = obj.optJSONArray("selectedDaysOfWeek")
+                val parsedDays = if (daysJson != null) {
+                    List(daysJson.length()) { d -> daysJson.getInt(d) }
+                } else {
+                    listOf(1, 2, 3, 4, 5, 6, 7)
+                }
+
                 MedicationReminderItem(
                     id = obj.optLong("id", System.nanoTime() + i),
                     name = obj.getString("name"),
@@ -1141,7 +1328,13 @@ class PlannerStorage(private val context: Context) {
                     hour = obj.getInt("hour"),
                     minute = obj.getInt("minute"),
                     isActive = obj.optBoolean("isActive", true),
-                    takenDates = takenState
+                    takenDates = takenState,
+                    scheduleTypeCode = obj.optString("scheduleTypeCode", MedicationScheduleType.DAILY.code),
+                    selectedDaysOfWeek = parsedDays,
+                    intervalHours = obj.optInt("intervalHours", 8),
+                    cycleActiveDays = obj.optInt("cycleActiveDays", 21),
+                    cyclePauseDays = obj.optInt("cyclePauseDays", 7),
+                    startDateIso = obj.optString("startDateIso", LocalDate.now().toString())
                 )
             }
         } catch (_: Exception) {
