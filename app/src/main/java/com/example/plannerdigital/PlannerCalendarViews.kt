@@ -40,6 +40,7 @@ fun AnnualView(
     onYearChange: (Int) -> Unit,
     onMonthSelected: (Month) -> Unit,
     storage: PlannerStorage,
+    syncVersion: Int = 0,
     periodDays: List<String>,
     autoCycleLength: Int,
     isCycleCalculatedFromHistory: Boolean
@@ -183,7 +184,9 @@ fun AnnualView(
                                 val isCurrentMonth = month == now.month && year == now.year
                                 val monthLabel = month.getDisplayName(TextStyle.FULL, localePt)
                                     .replaceFirstChar { it.uppercase() }
-                                val taskCount = remember(year, month) { storage.countTasksInMonth(ym) }
+                                val taskCount = remember(year, month, syncVersion) {
+                                    storage.countTasksInMonth(ym)
+                                }
                                 val hasMemory = memories.any { it.monthValue == month.value }
 
                                 Card(
@@ -1003,6 +1006,7 @@ fun MonthlyView(
     onDateSelected: (LocalDate) -> Unit,
     onMonthChange: (YearMonth) -> Unit,
     storage: PlannerStorage,
+    syncVersion: Int = 0,
     habits: List<HabitItem>,
     moodEntries: List<MoodEntry>,
     periodDays: List<String>,
@@ -1203,7 +1207,9 @@ fun MonthlyView(
 
                                 val dayCycleLog = cycleDayLogs[cellIso]
                                 val hasCycleLog = dayCycleLog?.hasAnyDetail() == true
-                                val hasTasks = remember(cellDate) { storage.hasDailyTasksForDate(cellDate) }
+                                val hasTasks = remember(cellDate, syncVersion) {
+                                    storage.hasDailyTasksForDate(cellDate)
+                                }
                                 val hasMood = monthMoods.any { it.isoDate == cellIso }
                                 val hasHabit = habits.any { it.completedDates.contains(cellIso) }
 
