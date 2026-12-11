@@ -18,6 +18,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
@@ -35,7 +36,7 @@ import java.util.Locale
 // ==================== VISÃO ANUAL ====================
 @Composable
 fun AnnualView(
-    selectedDate: LocalDate,
+    selectedYear: Int,
     onYearChange: (Int) -> Unit,
     onMonthSelected: (Month) -> Unit,
     storage: PlannerStorage,
@@ -43,8 +44,9 @@ fun AnnualView(
     autoCycleLength: Int,
     isCycleCalculatedFromHistory: Boolean
 ) {
-    val year = selectedDate.year
+    val year = selectedYear
     val localePt = Locale("pt", "BR")
+    val now = LocalDate.now()
 
     val annualGoalsKey = "annual_goals_$year"
     val annualGoals = remember(year) {
@@ -176,7 +178,7 @@ fun AnnualView(
                         ) {
                             rowMonths.forEach { month ->
                                 val ym = YearMonth.of(year, month)
-                                val isCurrentMonth = month == selectedDate.month && year == LocalDate.now().year
+                                val isCurrentMonth = month == now.month && year == now.year
                                 val monthLabel = month.getDisplayName(TextStyle.FULL, localePt)
                                     .replaceFirstChar { it.uppercase() }
                                 val taskCount = remember(year, month) { storage.countTasksInMonth(ym) }
@@ -988,9 +990,10 @@ fun CycleDayDetailDialog(
 // ==================== VISÃO MENSAL COMPLETA ====================
 @Composable
 fun MonthlyView(
+    yearMonth: YearMonth,
     selectedDate: LocalDate,
     onDateSelected: (LocalDate) -> Unit,
-    onMonthChange: (LocalDate) -> Unit,
+    onMonthChange: (YearMonth) -> Unit,
     storage: PlannerStorage,
     habits: List<HabitItem>,
     moodEntries: List<MoodEntry>,
@@ -1001,14 +1004,14 @@ fun MonthlyView(
     autoCycleLength: Int,
     isCycleCalculatedFromHistory: Boolean
 ) {
-    val yearMonth = YearMonth.from(selectedDate)
+    val context = LocalContext.current
     val daysInMonth = yearMonth.lengthOfMonth()
     val firstDayOfWeek = yearMonth.atDay(1).dayOfWeek.value % 7
     val weekDays = listOf("Dom", "Seg", "Ter", "Qua", "Qui", "Sex", "Sáb")
     val monthPrefix = yearMonth.toString()
 
     val localePt = Locale("pt", "BR")
-    val monthName = selectedDate.month.getDisplayName(TextStyle.FULL, localePt)
+    val monthName = yearMonth.month.getDisplayName(TextStyle.FULL, localePt)
         .replaceFirstChar { it.uppercase() }
 
     var menstrualEditMode by remember { mutableStateOf(false) }
@@ -1102,7 +1105,7 @@ fun MonthlyView(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            IconButton(onClick = { onMonthChange(selectedDate.minusMonths(1)) }) {
+            IconButton(onClick = { onMonthChange(yearMonth.minusMonths(1)) }) {
                 Icon(Icons.Rounded.ChevronLeft, contentDescription = "Mês anterior", tint = RosePrimary)
             }
             Text(
@@ -1117,7 +1120,27 @@ fun MonthlyView(
                 textAlign = TextAlign.Center,
                 modifier = Modifier.weight(1f)
             )
-            IconButton(onClick = { onMonthChange(selectedDate.plusMonths(1)) }) {
+            IconButton(
+                onClick = {
+                    PlannerPdfExporter.exportAndShareMonthlyReport(
+                        context = context,
+                        yearMonth = yearMonth,
+                        storage = storage,
+                        habits = habits,
+                        moodEntries = moodEntries,
+                        periodDays = periodDays,
+                        cycleDayLogs = cycleDayLogs,
+                        autoCycleLength = autoCycleLength
+                    )
+                }
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.PictureAsPdf,
+                    contentDescription = "Exportar PDF do mês",
+                    tint = RosePrimary
+                )
+            }
+            IconButton(onClick = { onMonthChange(yearMonth.plusMonths(1)) }) {
                 Icon(Icons.Rounded.ChevronRight, contentDescription = "Próximo mês", tint = RosePrimary)
             }
         }
