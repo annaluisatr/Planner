@@ -44,9 +44,9 @@ fun AnnualView(
     autoCycleLength: Int,
     isCycleCalculatedFromHistory: Boolean
 ) {
-    val year = selectedYear
+    val year = selectedYear.coerceIn(1970, 2100)
     val localePt = remember { Locale("pt", "BR") }
-    val now = remember(selectedYear) { LocalDate.now() }
+    val now = remember(year) { LocalDate.now() }
 
     val annualGoalsKey = "annual_goals_$year"
     val annualGoals = remember(year) {
@@ -75,8 +75,7 @@ fun AnnualView(
     var editingMemoryMonth by remember { mutableStateOf<Month?>(null) }
     var editingMemoryText by remember { mutableStateOf("") }
 
-    if (editingMemoryMonth != null) {
-        val m = editingMemoryMonth!!
+    editingMemoryMonth?.let { m ->
         val mName = m.getDisplayName(TextStyle.FULL, localePt).replaceFirstChar { it.uppercase() }
         AlertDialog(
             onDismissRequest = { editingMemoryMonth = null },
@@ -127,9 +126,12 @@ fun AnnualView(
         )
     }
 
-    val parsedYearPeriodDates = remember(periodDays.toList(), year) {
-        periodDays.mapNotNull { runCatching { LocalDate.parse(it) }.getOrNull() }
+    val periodSnapshot = periodDays.toList()
+    val parsedYearPeriodDates = remember(periodSnapshot, year) {
+        periodSnapshot
+            .mapNotNull { runCatching { LocalDate.parse(it) }.getOrNull() }
             .filter { it.year == year }
+            .distinct()
             .sorted()
     }
     val cycleStartsInYear = remember(parsedYearPeriodDates) {
@@ -207,7 +209,7 @@ fun AnnualView(
                                             verticalAlignment = Alignment.CenterVertically
                                         ) {
                                             Text(
-                                                text = String.format("%02d", month.value),
+                                                text = String.format(Locale.US, "%02d", month.value),
                                                 fontSize = 11.sp,
                                                 fontWeight = FontWeight.Bold,
                                                 color = if (isCurrentMonth) TodayAmber else RosePrimary
@@ -233,7 +235,9 @@ fun AnnualView(
                                             text = if (taskCount > 0) "$taskCount tarefas" else "${ym.lengthOfMonth()} dias",
                                             fontSize = 10.sp,
                                             color = if (taskCount > 0) TaskDotBlue else TextMuted,
-                                            fontWeight = if (taskCount > 0) FontWeight.SemiBold else FontWeight.Normal
+                                            fontWeight = if (taskCount > 0) FontWeight.SemiBold else FontWeight.Normal,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
                                         )
                                     }
                                 }
@@ -425,7 +429,7 @@ fun AnnualView(
                         Checkbox(
                             checked = goal.isDone,
                             onCheckedChange = { checked ->
-                                val idx = annualGoals.indexOf(goal)
+                                val idx = annualGoals.indexOfFirst { it.id == goal.id }
                                 if (idx >= 0) {
                                     annualGoals[idx] = goal.copy(isDone = checked)
                                     storage.saveCheckList(annualGoalsKey, annualGoals)
@@ -449,7 +453,7 @@ fun AnnualView(
                         }
                         IconButton(
                             onClick = {
-                                annualGoals.remove(goal)
+                                annualGoals.removeAll { it.id == goal.id }
                                 storage.saveCheckList(annualGoalsKey, annualGoals)
                             },
                             modifier = Modifier.size(26.dp)
@@ -552,12 +556,16 @@ fun StatMiniBox(
             text = value,
             fontSize = 16.sp,
             fontWeight = FontWeight.Bold,
-            color = accentColor
+            color = accentColor,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
         )
         Text(
             text = label,
             fontSize = 11.sp,
-            color = TextDark
+            color = TextDark,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
         )
     }
 }
@@ -1018,8 +1026,7 @@ fun MonthlyView(
     var menstrualEditMode by remember { mutableStateOf(false) }
     var cycleDetailDialogDate by remember { mutableStateOf<LocalDate?>(null) }
 
-    if (cycleDetailDialogDate != null) {
-        val targetDate = cycleDetailDialogDate!!
+    cycleDetailDialogDate?.let { targetDate ->
         val targetIso = targetDate.toString()
         CycleDayDetailDialog(
             date = targetDate,
@@ -1059,29 +1066,35 @@ fun MonthlyView(
     var newBillAmount by remember { mutableStateOf("") }
     var newBillDue by remember { mutableStateOf("") }
 
-    val parsedPeriodDates = remember(periodDays.toList()) {
-        periodDays.mapNotNull { runCatching { LocalDate.parse(it) }.getOrNull() }.sorted()
+    val periodSnapshot = periodDays.toList()
+    val parsedPeriodDates = remember(periodSnapshot) {
+        periodSnapshot
+            .mapNotNull { runCatching { LocalDate.parse(it) }.getOrNull() }
+            .distinct()
+            .sorted()
     }
     val lastCycleStart = remember(parsedPeriodDates) {
         parsedPeriodDates.lastOrNull { d -> !parsedPeriodDates.contains(d.minusDays(1)) }
     }
-    val predictedPeriodDates = remember(lastCycleStart, autoCycleLength) {
+    val safeCycleLength = autoCycleLength.coerceIn(15, 60)
+    val predictedPeriodDates = remember(lastCycleStart, safeCycleLength) {
         if (lastCycleStart == null) emptySet()
         else {
-            val nextStart = lastCycleStart.plusDays(autoCycleLength.toLong())
+            val nextStart = lastCycleStart.plusDays(safeCycleLength.toLong())
             (0L..4L).map { nextStart.plusDays(it) }.toSet()
         }
     }
-    val predictedFertileDates = remember(lastCycleStart, autoCycleLength) {
+    val predictedFertileDates = remember(lastCycleStart, safeCycleLength) {
         if (lastCycleStart == null) emptySet()
         else {
-            val ovulationDay = lastCycleStart.plusDays((autoCycleLength - 14).toLong())
+            val ovulationDay = lastCycleStart.plusDays((safeCycleLength - 14).toLong())
             (-3L..1L).map { ovulationDay.plusDays(it) }.toSet()
         }
     }
 
-    val monthMoods = remember(moodEntries.toList(), monthPrefix) {
-        moodEntries.filter { it.isoDate.startsWith(monthPrefix) }
+    val moodsSnapshot = moodEntries.toList()
+    val monthMoods = remember(moodsSnapshot, monthPrefix) {
+        moodsSnapshot.filter { it.isoDate.startsWith(monthPrefix) }
     }
     val moodSummary = remember(monthMoods) {
         monthMoods.groupBy { it.moodEmoji to it.moodLabel }
@@ -1089,8 +1102,9 @@ fun MonthlyView(
             .sortedByDescending { it.third }
     }
 
-    val monthCycleLogs = remember(cycleDayLogs.toMap(), monthPrefix) {
-        cycleDayLogs.values
+    val logsSnapshot = cycleDayLogs.toMap()
+    val monthCycleLogs = remember(logsSnapshot, monthPrefix) {
+        logsSnapshot.values
             .filter { it.isoDate.startsWith(monthPrefix) && it.hasAnyDetail() }
             .sortedByDescending { it.isoDate }
     }
@@ -1131,7 +1145,7 @@ fun MonthlyView(
                         moodEntries = moodEntries,
                         periodDays = periodDays,
                         cycleDayLogs = cycleDayLogs,
-                        autoCycleLength = autoCycleLength
+                        autoCycleLength = safeCycleLength
                     )
                 }
             ) {
@@ -1228,10 +1242,15 @@ fun MonthlyView(
                                         },
                                     contentAlignment = Alignment.Center
                                 ) {
-                                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    Column(
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.Center
+                                    ) {
                                         Text(
                                             text = dayNumber.toString(),
-                                            fontSize = 13.sp,
+                                            fontSize = 12.sp,
+                                            lineHeight = 13.sp,
+                                            maxLines = 1,
                                             fontWeight = if (isPeriod || isSelected || isToday) FontWeight.Bold else FontWeight.Normal,
                                             color = when {
                                                 isPeriod -> Color.White
@@ -1250,14 +1269,14 @@ fun MonthlyView(
                                                     .clip(CircleShape)
                                                     .background(if (isPeriod) Color.White.copy(alpha = 0.95f) else Color.Transparent)
                                                     .padding(
-                                                        horizontal = if (isPeriod) 3.dp else 0.dp,
+                                                        horizontal = if (isPeriod) 2.dp else 0.dp,
                                                         vertical = if (isPeriod) 1.dp else 0.dp
                                                     )
                                             ) {
-                                                if (hasCycleLog) Box(modifier = Modifier.size(5.dp).clip(CircleShape).background(CycleLogPink))
-                                                if (hasTasks) Box(modifier = Modifier.size(5.dp).clip(CircleShape).background(TaskDotBlue))
-                                                if (hasHabit) Box(modifier = Modifier.size(5.dp).clip(CircleShape).background(HabitDotGreen))
-                                                if (hasMood) Box(modifier = Modifier.size(5.dp).clip(CircleShape).background(MoodDotViolet))
+                                                if (hasCycleLog) Box(modifier = Modifier.size(4.dp).clip(CircleShape).background(CycleLogPink))
+                                                if (hasTasks) Box(modifier = Modifier.size(4.dp).clip(CircleShape).background(TaskDotBlue))
+                                                if (hasHabit) Box(modifier = Modifier.size(4.dp).clip(CircleShape).background(HabitDotGreen))
+                                                if (hasMood) Box(modifier = Modifier.size(4.dp).clip(CircleShape).background(MoodDotViolet))
                                             }
                                         }
                                     }
@@ -1327,7 +1346,7 @@ fun MonthlyView(
                         )
                         Text(
                             text = if (lastCycleStart != null) {
-                                val nextDate = lastCycleStart.plusDays(autoCycleLength.toLong())
+                                val nextDate = lastCycleStart.plusDays(safeCycleLength.toLong())
                                 "Próximo ciclo previsto: ${nextDate.format(DateTimeFormatter.ofPattern("dd/MM"))}"
                             } else {
                                 "Registre menstruação, TPM, muco e relação"
@@ -1419,7 +1438,7 @@ fun MonthlyView(
                             .padding(horizontal = 10.dp, vertical = 5.dp)
                     ) {
                         Text(
-                            text = "$autoCycleLength dias",
+                            text = "$safeCycleLength dias",
                             fontSize = 13.sp,
                             fontWeight = FontWeight.Bold,
                             color = PeriodCoral
@@ -1589,9 +1608,10 @@ fun MonthlyView(
                 if (habits.isEmpty()) {
                     Text("Nenhum hábito cadastrado.", fontSize = 12.sp, color = TextMuted)
                 } else {
+                    val safeDaysInMonth = daysInMonth.coerceAtLeast(1)
                     habits.forEach { habit ->
                         val doneCount = habit.completedDates.count { it.startsWith(monthPrefix) }
-                        val ratio = doneCount.toFloat() / daysInMonth.toFloat()
+                        val ratio = (doneCount.toFloat() / safeDaysInMonth.toFloat()).coerceIn(0f, 1f)
                         val pct = (ratio * 100).toInt()
 
                         Column(modifier = Modifier.padding(vertical = 4.dp)) {
@@ -1601,7 +1621,7 @@ fun MonthlyView(
                             ) {
                                 Text(text = habit.name, fontSize = 13.sp, fontWeight = FontWeight.Medium, color = TextDark)
                                 Text(
-                                    text = "$doneCount/$daysInMonth ($pct%)",
+                                    text = "$doneCount/$safeDaysInMonth ($pct%)",
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.Bold,
                                     color = HabitDotGreen
@@ -1690,7 +1710,7 @@ fun MonthlyView(
                         Checkbox(
                             checked = goal.isDone,
                             onCheckedChange = { checked ->
-                                val idx = monthlyGoals.indexOf(goal)
+                                val idx = monthlyGoals.indexOfFirst { it.id == goal.id }
                                 if (idx >= 0) {
                                     monthlyGoals[idx] = goal.copy(isDone = checked)
                                     storage.saveCheckList(monthlyGoalsKey, monthlyGoals)
@@ -1707,7 +1727,7 @@ fun MonthlyView(
                         )
                         IconButton(
                             onClick = {
-                                monthlyGoals.remove(goal)
+                                monthlyGoals.removeAll { it.id == goal.id }
                                 storage.saveCheckList(monthlyGoalsKey, monthlyGoals)
                             },
                             modifier = Modifier.size(26.dp)
@@ -1834,7 +1854,7 @@ fun MonthlyView(
                         Checkbox(
                             checked = bill.isPaid,
                             onCheckedChange = { paid ->
-                                val idx = monthlyBills.indexOf(bill)
+                                val idx = monthlyBills.indexOfFirst { it.id == bill.id }
                                 if (idx >= 0) {
                                     monthlyBills[idx] = bill.copy(isPaid = paid)
                                     storage.saveBills(monthlyBillsKey, monthlyBills)
@@ -1864,7 +1884,7 @@ fun MonthlyView(
                         }
                         IconButton(
                             onClick = {
-                                monthlyBills.remove(bill)
+                                monthlyBills.removeAll { it.id == bill.id }
                                 storage.saveBills(monthlyBillsKey, monthlyBills)
                             },
                             modifier = Modifier.size(26.dp)
