@@ -26,7 +26,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -124,7 +123,7 @@ fun DailyView(
         val totalToday = dailyTasks.size
         val doneToday = dailyTasks.count { it.isDone }
         val habitsDoneToday = habits.count { it.completedDates.contains(selectedIso) }
-        val medsTakenToday = scheduledMedsToday.count { it.takenDates.contains(selectedIso) }
+        val medsTakenToday = scheduledMedsToday.count { isMedicationFullyTakenOnDate(it, selectedIso) }
 
         Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
             Row(
@@ -688,26 +687,36 @@ fun TasksSectionCard(
                                 } else {
                                     ""
                                 }
+
+                                var ruleId: Long? = null
+                                if (selectedRecurrence != TaskRecurrence.NONE) {
+                                    val existingRule = recurringRules.find {
+                                        it.text.equals(cleanText, ignoreCase = true)
+                                    }
+                                    if (existingRule != null) {
+                                        ruleId = existingRule.id
+                                    } else {
+                                        val newRule = RecurringTaskRule(
+                                            text = cleanText,
+                                            recurrence = selectedRecurrence,
+                                            startDateIso = selectedDate.toString()
+                                        )
+                                        ruleId = newRule.id
+                                        recurringRules.add(newRule)
+                                    }
+                                }
+
                                 val item = CheckItem(
                                     text = cleanText,
                                     reminderTime = timeStr,
                                     recurrenceCode = selectedRecurrence.code,
+                                    recurringRuleId = ruleId,
                                     priority = selectedPriority
                                 )
                                 dailyTasks.add(0, item)
                                 onSaveDaily()
-
-                                if (selectedRecurrence != TaskRecurrence.NONE) {
-                                    if (recurringRules.none { it.text.equals(cleanText, ignoreCase = true) }) {
-                                        recurringRules.add(
-                                            RecurringTaskRule(
-                                                text = cleanText,
-                                                recurrence = selectedRecurrence,
-                                                startDateIso = selectedDate.toString()
-                                            )
-                                        )
-                                        onSaveRecurringRules()
-                                    }
+                                if (ruleId != null) {
+                                    onSaveRecurringRules()
                                 }
 
                                 if (reminderEnabled) {
@@ -1263,7 +1272,7 @@ private fun EditTaskDialog(
     }
 }
 
-// ==================== 2. LISTAS POR CATEGORIA ====================
+// ==================== 2. LISTAS POR CATEGORIA (COM EDIÇÃO DE ITEM E CATEGORIA) ====================
 @Composable
 fun CategorizedChecklistCard(
     accentColor: Color,
@@ -1275,6 +1284,7 @@ fun CategorizedChecklistCard(
     var input by remember { mutableStateOf("") }
     var selectedCategory by remember { mutableStateOf(categories.first()) }
     var filterCategory by remember { mutableStateOf("Todos") }
+    var editingItem by remember { mutableStateOf<CheckItem?>(null) }
 
     Card(
         shape = RoundedCornerShape(24.dp),
@@ -1373,6 +1383,7 @@ fun CategorizedChecklistCard(
                                 onSave()
                             }
                         },
+                        onEdit = { editingItem = item },
                         onDelete = {
                             items.removeAll { it.id == item.id }
                             onSave()
@@ -1381,6 +1392,68 @@ fun CategorizedChecklistCard(
                 }
             }
         }
+    }
+
+    editingItem?.let { target ->
+        var editText by remember { mutableStateOf(target.text) }
+        var editTag by remember { mutableStateOf(target.tag.ifEmpty { categories.first() }) }
+
+        AlertDialog(
+            onDismissRequest = { editingItem = null },
+            containerColor = CardWhite,
+            title = { Text("Editar Item", fontWeight = FontWeight.Bold, color = TextDark) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(
+                        value = editText,
+                        onValueChange = { editText = it },
+                        label = { Text("Descrição") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Text("Categoria:", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = TextDark)
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        categories.forEach { cat ->
+                            FilterChip(
+                                selected = editTag == cat,
+                                onClick = { editTag = cat },
+                                label = { Text(cat, fontSize = 11.sp) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = accentColor.copy(alpha = 0.2f),
+                                    selectedLabelColor = accentColor
+                                )
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        if (editText.isNotBlank()) {
+                            val idx = items.indexOfFirst { it.id == target.id }
+                            if (idx >= 0) {
+                                items[idx] = target.copy(text = editText.trim(), tag = editTag)
+                                onSave()
+                            }
+                            editingItem = null
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = accentColor)
+                ) {
+                    Text("Salvar")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { editingItem = null }) {
+                    Text("Cancelar", color = TextMuted)
+                }
+            }
+        )
     }
 }
 
@@ -1877,7 +1950,7 @@ fun HabitTrackerCard(
     }
 }
 
-// ==================== 4. DIÁRIO & SENTIMENTOS (COM FOTOS E FORMATAÇÃO) ====================
+// ==================== 4. DIÁRIO & SENTIMENTOS (COM FOTOS, FORMATAÇÃO E EDIÇÃO) ====================
 @Composable
 fun MoodJournalCard(
     selectedDate: LocalDate,
@@ -1908,6 +1981,7 @@ fun MoodJournalCard(
     var spans by remember { mutableStateOf<List<RichSpanData>>(emptyList()) }
     var selectedCardBg by remember { mutableIntStateOf(cardColors.first()) }
     val attachedPhotos = remember { mutableStateListOf<String>() }
+    var editingEntry by remember { mutableStateOf<MoodEntry?>(null) }
 
     val photoPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.GetContent()
@@ -1938,6 +2012,17 @@ fun MoodJournalCard(
                 underline = toggleUnderline,
                 highlightColorArgb = highlightArgb
             )
+        }
+    }
+
+    fun clearStyleInSelection() {
+        val sel = noteField.selection
+        val start = minOf(sel.start, sel.end)
+        val end = maxOf(sel.start, sel.end)
+        spans = if (start < end) {
+            spans.filterNot { sp -> sp.start >= start && sp.end <= end }
+        } else {
+            emptyList()
         }
     }
 
@@ -1992,7 +2077,7 @@ fun MoodJournalCard(
 
             Spacer(modifier = Modifier.height(8.dp))
 
-            // Barra de formatação + foto + cor do papel
+            // Barra de formatação + limpar estilo + foto + cor do papel
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -2023,6 +2108,14 @@ fun MoodJournalCard(
                     modifier = Modifier.size(32.dp).clip(RoundedCornerShape(8.dp)).background(Color(0xFFFEF08A))
                 ) {
                     Icon(Icons.Rounded.BorderColor, contentDescription = "Marca-texto", tint = TextDark, modifier = Modifier.size(16.dp))
+                }
+                if (spans.isNotEmpty()) {
+                    IconButton(
+                        onClick = { clearStyleInSelection() },
+                        modifier = Modifier.size(32.dp).clip(RoundedCornerShape(8.dp)).background(BgCream)
+                    ) {
+                        Icon(Icons.Rounded.FormatClear, contentDescription = "Limpar formatação", tint = TextMuted, modifier = Modifier.size(16.dp))
+                    }
                 }
                 IconButton(
                     onClick = { photoPickerLauncher.launch("image/*") },
@@ -2158,7 +2251,10 @@ fun MoodJournalCard(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.weight(1f)
+                            ) {
                                 Text(entry.moodEmoji, fontSize = 20.sp)
                                 Spacer(modifier = Modifier.width(8.dp))
                                 Column {
@@ -2175,15 +2271,23 @@ fun MoodJournalCard(
                                     )
                                 }
                             }
-                            IconButton(
-                                onClick = {
-                                    entry.photoPaths.forEach { DiaryPhotoStorage.deletePhotoFile(context, it) }
-                                    entries.remove(entry)
-                                    onSave()
-                                },
-                                modifier = Modifier.size(24.dp)
-                            ) {
-                                Icon(Icons.Rounded.DeleteOutline, contentDescription = "Excluir", tint = TextMuted, modifier = Modifier.size(16.dp))
+                            Row {
+                                IconButton(
+                                    onClick = { editingEntry = entry },
+                                    modifier = Modifier.size(26.dp)
+                                ) {
+                                    Icon(Icons.Rounded.Edit, contentDescription = "Editar", tint = TextMuted, modifier = Modifier.size(16.dp))
+                                }
+                                IconButton(
+                                    onClick = {
+                                        entry.photoPaths.forEach { DiaryPhotoStorage.deletePhotoFile(context, it) }
+                                        entries.remove(entry)
+                                        onSave()
+                                    },
+                                    modifier = Modifier.size(26.dp)
+                                ) {
+                                    Icon(Icons.Rounded.DeleteOutline, contentDescription = "Excluir", tint = TextMuted, modifier = Modifier.size(16.dp))
+                                }
                             }
                         }
 
@@ -2221,15 +2325,130 @@ fun MoodJournalCard(
             }
         }
     }
+
+    editingEntry?.let { targetEntry ->
+        var editMood by remember {
+            mutableStateOf(
+                moods.find { it.second == targetEntry.moodLabel }
+                    ?: (targetEntry.moodEmoji to targetEntry.moodLabel)
+            )
+        }
+        var editTitle by remember { mutableStateOf(targetEntry.title) }
+        var editNote by remember { mutableStateOf(targetEntry.note) }
+        var editBg by remember { mutableIntStateOf(targetEntry.cardBgArgb) }
+
+        AlertDialog(
+            onDismissRequest = { editingEntry = null },
+            containerColor = CardWhite,
+            title = { Text("Editar Página do Diário", fontWeight = FontWeight.Bold, color = TextDark) },
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        moods.forEach { m ->
+                            val isSel = editMood.second == m.second
+                            FilterChip(
+                                selected = isSel,
+                                onClick = { editMood = m },
+                                label = { Text("${m.first} ${m.second}", fontSize = 11.sp) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = MoodLilac.copy(alpha = 0.16f),
+                                    selectedLabelColor = MoodLilac
+                                )
+                            )
+                        }
+                    }
+
+                    OutlinedTextField(
+                        value = editTitle,
+                        onValueChange = { editTitle = it },
+                        label = { Text("Título") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    OutlinedTextField(
+                        value = editNote,
+                        onValueChange = { editNote = it },
+                        label = { Text("Texto") },
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(120.dp)
+                    )
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text("Cor do papel:", fontSize = 12.sp, color = TextMuted)
+                        cardColors.forEach { argb ->
+                            Box(
+                                modifier = Modifier
+                                    .size(22.dp)
+                                    .clip(CircleShape)
+                                    .background(Color(argb))
+                                    .border(
+                                        width = if (editBg == argb) 2.dp else 1.dp,
+                                        color = if (editBg == argb) MoodLilac else SandBeige,
+                                        shape = CircleShape
+                                    )
+                                    .clickable { editBg = argb }
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val idx = entries.indexOfFirst { it.id == targetEntry.id }
+                        if (idx >= 0) {
+                            val adjustedSpans = adjustSpansForTextEdit(
+                                oldText = targetEntry.note,
+                                newText = editNote.trim(),
+                                oldSpans = targetEntry.spans
+                            )
+                            entries[idx] = targetEntry.copy(
+                                moodEmoji = editMood.first,
+                                moodLabel = editMood.second,
+                                title = editTitle.trim(),
+                                note = editNote.trim(),
+                                spans = adjustedSpans,
+                                cardBgArgb = editBg
+                            )
+                            onSave()
+                        }
+                        editingEntry = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = MoodLilac)
+                ) {
+                    Text("Salvar")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { editingEntry = null }) {
+                    Text("Cancelar", color = TextMuted)
+                }
+            }
+        )
+    }
 }
 
-// ==================== 5. NOTAS POR CATEGORIA ====================
+// ==================== 5. NOTAS POR CATEGORIA (COM EDIÇÃO) ====================
 @Composable
 fun NotesSectionCard(notes: SnapshotStateList<NoteItem>, onSave: () -> Unit) {
     var title by remember { mutableStateOf("") }
     var content by remember { mutableStateOf("") }
     var selectedCategory by remember { mutableStateOf("Pessoal") }
     var filterCategory by remember { mutableStateOf("Todas") }
+    var editingNote by remember { mutableStateOf<NoteItem?>(null) }
     val categories = listOf("Pessoal", "Ideias", "Listas", "Livros & Filmes", "Geral")
 
     Card(
@@ -2329,7 +2548,10 @@ fun NotesSectionCard(notes: SnapshotStateList<NoteItem>, onSave: () -> Unit) {
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.weight(1f)
+                            ) {
                                 Surface(shape = RoundedCornerShape(8.dp), color = SandBeige) {
                                     Text(
                                         note.category,
@@ -2342,14 +2564,22 @@ fun NotesSectionCard(notes: SnapshotStateList<NoteItem>, onSave: () -> Unit) {
                                 Spacer(modifier = Modifier.width(8.dp))
                                 Text(note.title, fontWeight = FontWeight.Bold, fontSize = 14.sp, color = TextDark)
                             }
-                            IconButton(
-                                onClick = {
-                                    notes.remove(note)
-                                    onSave()
-                                },
-                                modifier = Modifier.size(24.dp)
-                            ) {
-                                Icon(Icons.Rounded.DeleteOutline, contentDescription = "Excluir", tint = TextMuted, modifier = Modifier.size(16.dp))
+                            Row {
+                                IconButton(
+                                    onClick = { editingNote = note },
+                                    modifier = Modifier.size(26.dp)
+                                ) {
+                                    Icon(Icons.Rounded.Edit, contentDescription = "Editar", tint = TextMuted, modifier = Modifier.size(16.dp))
+                                }
+                                IconButton(
+                                    onClick = {
+                                        notes.remove(note)
+                                        onSave()
+                                    },
+                                    modifier = Modifier.size(26.dp)
+                                ) {
+                                    Icon(Icons.Rounded.DeleteOutline, contentDescription = "Excluir", tint = TextMuted, modifier = Modifier.size(16.dp))
+                                }
                             }
                         }
                         if (note.content.isNotBlank()) {
@@ -2361,9 +2591,78 @@ fun NotesSectionCard(notes: SnapshotStateList<NoteItem>, onSave: () -> Unit) {
             }
         }
     }
+
+    editingNote?.let { targetNote ->
+        var editTitle by remember { mutableStateOf(targetNote.title) }
+        var editContent by remember { mutableStateOf(targetNote.content) }
+        var editCat by remember { mutableStateOf(targetNote.category) }
+
+        AlertDialog(
+            onDismissRequest = { editingNote = null },
+            containerColor = CardWhite,
+            title = { Text("Editar Nota", fontWeight = FontWeight.Bold, color = TextDark) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(
+                        value = editTitle,
+                        onValueChange = { editTitle = it },
+                        label = { Text("Título") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = editContent,
+                        onValueChange = { editContent = it },
+                        label = { Text("Conteúdo") },
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(110.dp)
+                    )
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        categories.forEach { cat ->
+                            FilterChip(
+                                selected = editCat == cat,
+                                onClick = { editCat = cat },
+                                label = { Text(cat, fontSize = 11.sp) }
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val idx = notes.indexOfFirst { it.id == targetNote.id }
+                        if (idx >= 0 && (editTitle.isNotBlank() || editContent.isNotBlank())) {
+                            notes[idx] = targetNote.copy(
+                                title = editTitle.trim().ifBlank { "Nota Rápida" },
+                                content = editContent.trim(),
+                                category = editCat
+                            )
+                            onSave()
+                        }
+                        editingNote = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = PlannerSection.NOTAS.color)
+                ) {
+                    Text("Salvar")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { editingNote = null }) {
+                    Text("Cancelar", color = TextMuted)
+                }
+            }
+        )
+    }
 }
 
-// ==================== 6. MEDICAÇÕES & LEMBRETES COM REPETIÇÃO PERSONALIZADA ====================
+// ==================== 6. MEDICAÇÕES & LEMBRETES COM CONTROLE POR DOSE ====================
 @Composable
 fun MedicationsSectionCard(
     selectedDate: LocalDate,
@@ -2571,56 +2870,133 @@ fun MedicationsSectionCard(
             if (dueForSelectedDate.isNotEmpty()) {
                 HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp), color = SandBeige)
                 Text(
-                    text = "Previstas para $formattedDay (${dueForSelectedDate.count { it.takenDates.contains(selectedIso) }}/${dueForSelectedDate.size} tomadas)",
+                    text = "Previstas para $formattedDay (${dueForSelectedDate.count { isMedicationFullyTakenOnDate(it, selectedIso) }}/${dueForSelectedDate.size} completas)",
                     fontWeight = FontWeight.Bold,
                     fontSize = 13.sp,
                     color = MedTeal
                 )
                 Spacer(modifier = Modifier.height(6.dp))
                 dueForSelectedDate.forEach { med ->
-                    val isTaken = med.takenDates.contains(selectedIso)
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = if (isTaken) SageLight else MedSoftBg,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 3.dp)
-                            .clickable {
-                                if (isTaken) med.takenDates.remove(selectedIso) else med.takenDates.add(selectedIso)
-                                onSave()
-                            }
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
-                            verticalAlignment = Alignment.CenterVertically
+                    val doseTimes = getMedicationDailyDoseTimes(med)
+                    val isComplete = isMedicationFullyTakenOnDate(med, selectedIso)
+
+                    if (doseTimes.size <= 1) {
+                        val singleTime = doseTimes.firstOrNull() ?: String.format("%02d:%02d", med.hour, med.minute)
+                        val doseKey = getMedicationDoseKey(selectedIso, singleTime)
+                        val isTaken = med.takenDates.contains(selectedIso) || med.takenDates.contains(doseKey)
+
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (isTaken) SageLight else MedSoftBg,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 3.dp)
+                                .clickable {
+                                    if (isTaken) {
+                                        med.takenDates.remove(selectedIso)
+                                        med.takenDates.remove(doseKey)
+                                    } else {
+                                        med.takenDates.add(doseKey)
+                                    }
+                                    onSave()
+                                }
                         ) {
-                            Icon(
-                                imageVector = if (isTaken) Icons.Rounded.CheckCircle else Icons.Rounded.RadioButtonUnchecked,
-                                contentDescription = null,
-                                tint = if (isTaken) SageAccent else MedTeal,
-                                modifier = Modifier.size(20.dp)
-                            )
-                            Spacer(modifier = Modifier.width(10.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = med.name,
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    textDecoration = if (isTaken) TextDecoration.LineThrough else TextDecoration.None,
-                                    color = if (isTaken) TextMuted else TextDark
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = if (isTaken) Icons.Rounded.CheckCircle else Icons.Rounded.RadioButtonUnchecked,
+                                    contentDescription = null,
+                                    tint = if (isTaken) SageAccent else MedTeal,
+                                    modifier = Modifier.size(20.dp)
                                 )
+                                Spacer(modifier = Modifier.width(10.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = med.name,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        textDecoration = if (isTaken) TextDecoration.LineThrough else TextDecoration.None,
+                                        color = if (isTaken) TextMuted else TextDark
+                                    )
+                                    Text(
+                                        text = singleTime,
+                                        fontSize = 11.sp,
+                                        color = TextMuted
+                                    )
+                                }
                                 Text(
-                                    text = formatMedicationDailyTimes(med),
+                                    text = if (isTaken) "Tomado" else "Marcar",
                                     fontSize = 11.sp,
-                                    color = TextMuted
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (isTaken) SageAccent else MedTeal
                                 )
                             }
-                            Text(
-                                text = if (isTaken) "Tomado" else "Marcar",
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = if (isTaken) SageAccent else MedTeal
-                            )
+                        }
+                    } else {
+                        // Controle individual para cada dose/horário no dia
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (isComplete) SageLight else MedSoftBg,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 3.dp)
+                        ) {
+                            Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)) {
+                                val takenCount = doseTimes.count { t ->
+                                    med.takenDates.contains(getMedicationDoseKey(selectedIso, t))
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = med.name,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = TextDark
+                                    )
+                                    Text(
+                                        text = "$takenCount/${doseTimes.size} doses",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (isComplete) SageAccent else MedTeal
+                                    )
+                                }
+                                Spacer(modifier = Modifier.height(6.dp))
+                                Row(
+                                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    doseTimes.forEach { timeSlot ->
+                                        val slotKey = getMedicationDoseKey(selectedIso, timeSlot)
+                                        val slotTaken = med.takenDates.contains(slotKey)
+                                        FilterChip(
+                                            selected = slotTaken,
+                                            onClick = {
+                                                if (slotTaken) med.takenDates.remove(slotKey)
+                                                else med.takenDates.add(slotKey)
+                                                onSave()
+                                            },
+                                            leadingIcon = {
+                                                Icon(
+                                                    imageVector = if (slotTaken) Icons.Rounded.CheckCircle else Icons.Rounded.Schedule,
+                                                    contentDescription = null,
+                                                    modifier = Modifier.size(14.dp)
+                                                )
+                                            },
+                                            label = { Text(timeSlot, fontSize = 11.sp) },
+                                            colors = FilterChipDefaults.filterChipColors(
+                                                selectedContainerColor = SageAccent,
+                                                selectedLabelColor = Color.White,
+                                                selectedLeadingIconColor = Color.White
+                                            )
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }
