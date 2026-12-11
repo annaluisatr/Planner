@@ -41,6 +41,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -55,6 +56,14 @@ import java.time.temporal.ChronoUnit
 import java.time.temporal.TemporalAdjusters
 import java.util.Locale
 
+private enum class QuickEditTarget {
+    DAILY_TASK,
+    SHOPPING_ITEM,
+    HOME_ROUTINE,
+    WORK_TASK,
+    MEDICATION
+}
+
 // ==================== VISÃO DIÁRIA COM DESLIZE HORIZONTAL ====================
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -65,6 +74,11 @@ fun DailyViewWithPager(
     activeSection: PlannerSection,
     onSectionChange: (PlannerSection) -> Unit,
     storage: PlannerStorage,
+    dailySyncVersion: Int = 0,
+    overdueCount: Int = 0,
+    onOpenOverdueModal: () -> Unit = {},
+    onQuickMoveOverdueToToday: () -> Unit = {},
+    onDailyTasksModified: () -> Unit = {},
     undatedTasks: MutableList<CheckItem>,
     onSaveUndatedTasks: () -> Unit,
     medicationReminders: MutableList<MedicationReminderItem>,
@@ -116,7 +130,7 @@ fun DailyViewWithPager(
         val pageDate = anchorDate.plusDays((page - initialPage).toLong())
         val dailyTasksKey = "daily_tasks_$pageDate"
 
-        val pageDailyTasks = remember(pageDate) {
+        val pageDailyTasks = remember(pageDate, dailySyncVersion) {
             mutableStateListOf<CheckItem>().apply {
                 val defaultToday = if (pageDate == LocalDate.now()) {
                     listOf(
@@ -133,6 +147,9 @@ fun DailyViewWithPager(
         SingleDayUnifiedScrollPage(
             pageDate = pageDate,
             storage = storage,
+            overdueCount = overdueCount,
+            onOpenOverdueModal = onOpenOverdueModal,
+            onQuickMoveOverdueToToday = onQuickMoveOverdueToToday,
             onPrevDay = {
                 coroutineScope.launch {
                     pagerState.animateScrollToPage((page - 1).coerceAtLeast(0))
@@ -147,7 +164,10 @@ fun DailyViewWithPager(
             activeSection = activeSection,
             onSectionChange = onSectionChange,
             dailyTasks = pageDailyTasks,
-            onSaveDailyTasks = { storage.saveCheckList(dailyTasksKey, pageDailyTasks) },
+            onSaveDailyTasks = {
+                storage.saveCheckList(dailyTasksKey, pageDailyTasks)
+                onDailyTasksModified()
+            },
             undatedTasks = undatedTasks,
             onSaveUndatedTasks = onSaveUndatedTasks,
             medicationReminders = medicationReminders,
@@ -177,6 +197,9 @@ fun DailyViewWithPager(
 fun SingleDayUnifiedScrollPage(
     pageDate: LocalDate,
     storage: PlannerStorage,
+    overdueCount: Int,
+    onOpenOverdueModal: () -> Unit,
+    onQuickMoveOverdueToToday: () -> Unit,
     onPrevDay: () -> Unit,
     onNextDay: () -> Unit,
     onGoToToday: () -> Unit,
@@ -216,6 +239,21 @@ fun SingleDayUnifiedScrollPage(
     var selectedTaskRecurrence by remember { mutableStateOf(TaskRecurrence.NONE) }
     var undatedInputText by remember { mutableStateOf("") }
     var isUndatedExpanded by remember { mutableStateOf(true) }
+
+    // Estados de Filtro (Ocultar concluídos) e Ordenação
+    var hideCompletedTasks by remember { mutableStateOf(false) }
+    var sortOptionTasks by remember { mutableStateOf(ListSortOption.DEFAULT) }
+
+    var hideCompletedShopping by remember { mutableStateOf(false) }
+    var sortOptionShopping by remember { mutableStateOf(ListSortOption.DEFAULT) }
+
+    var hideCompletedWork by remember { mutableStateOf(false) }
+    var sortOptionWork by remember { mutableStateOf(ListSortOption.DEFAULT) }
+
+    // Estado do Modal de Edição Rápida
+    var quickEditTarget by remember { mutableStateOf<QuickEditTarget?>(null) }
+    var editingCheckItem by remember { mutableStateOf<CheckItem?>(null) }
+    var editingMedication by remember { mutableStateOf<MedicationReminderItem?>(null) }
 
     var medNameInput by remember { mutableStateOf("") }
     var medDoseInput by remember { mutableStateOf("") }
@@ -268,6 +306,93 @@ fun SingleDayUnifiedScrollPage(
                 Toast.makeText(context, "Não foi possível carregar a foto.", Toast.LENGTH_SHORT).show()
             }
         }
+    }
+
+    // ==================== MODAL DE EDIÇÃO RÁPIDA ====================
+    if (quickEditTarget != null) {
+        QuickEditItemModal(
+            target = quickEditTarget!!,
+            checkItem = editingCheckItem,
+            medicationItem = editingMedication,
+            shoppingCategories = shoppingCategories,
+            onDismiss = {
+                quickEditTarget = null
+                editingCheckItem = null
+                editingMedication = null
+            },
+            onSaveCheckItem = { updated ->
+                when (quickEditTarget) {
+                    QuickEditTarget.DAILY_TASK -> {
+                        val idx = dailyTasks.indexOfFirst { it.id == updated.id }
+                        if (idx >= 0) {
+                            dailyTasks[idx] = updated
+                            if (updated.reminderTime.isNotEmpty() && !updated.isDone) {
+                                val parts = updated.reminderTime.split(":")
+                                if (parts.size == 2) {
+                                    ReminderScheduler.scheduleOneTimeTask(
+                                        context = context,
+                                        id = updated.id,
+                                        title = updated.text,
+                                        date = pageDate,
+                                        hour = parts[0].toIntOrNull() ?: 9,
+                                        minute = parts[1].toIntOrNull() ?: 0
+                                    )
+                                }
+                            } else {
+                                ReminderScheduler.cancelReminder(context, updated.id)
+                            }
+                            onSaveDailyTasks()
+                        }
+                    }
+                    QuickEditTarget.SHOPPING_ITEM -> {
+                        val idx = shoppingList.indexOfFirst { it.id == updated.id }
+                        if (idx >= 0) {
+                            shoppingList[idx] = updated
+                            onSaveShoppingList()
+                        }
+                    }
+                    QuickEditTarget.HOME_ROUTINE -> {
+                        val idx = homeRoutines.indexOfFirst { it.id == updated.id }
+                        if (idx >= 0) {
+                            homeRoutines[idx] = updated
+                            onSaveHomeRoutines()
+                        }
+                    }
+                    QuickEditTarget.WORK_TASK -> {
+                        val idx = workTasks.indexOfFirst { it.id == updated.id }
+                        if (idx >= 0) {
+                            workTasks[idx] = updated
+                            onSaveWorkTasks()
+                        }
+                    }
+                    else -> {}
+                }
+                quickEditTarget = null
+                editingCheckItem = null
+            },
+            onSaveMedication = { updatedMed ->
+                val idx = medicationReminders.indexOfFirst { it.id == updatedMed.id }
+                if (idx >= 0) {
+                    medicationReminders[idx] = updatedMed
+                    medicationReminders.sortWith(compareBy({ it.hour }, { it.minute }))
+                    onSaveMedications()
+                    if (updatedMed.isActive) {
+                        ReminderScheduler.scheduleDailyMedication(
+                            context = context,
+                            id = updatedMed.id,
+                            title = updatedMed.name,
+                            notes = updatedMed.dosageOrNote,
+                            hour = updatedMed.hour,
+                            minute = updatedMed.minute
+                        )
+                    } else {
+                        ReminderScheduler.cancelReminder(context, updatedMed.id)
+                    }
+                }
+                quickEditTarget = null
+                editingMedication = null
+            }
+        )
     }
 
     if (previewPhotoFile != null) {
@@ -423,6 +548,132 @@ fun SingleDayUnifiedScrollPage(
             }
         }
 
+        // ==================== CARD RESUMO PANORÂMICO DO DIA ====================
+        item(key = "daily_panoramic_summary") {
+            val pageIso = pageDate.toString()
+            val tasksDone = dailyTasks.count { it.isDone }
+            val tasksTotal = dailyTasks.size
+            val habitsDone = habits.count { it.completedDates.contains(pageIso) }
+            val habitsTotal = habits.size
+            val medsTaken = medicationReminders.count { it.takenDates.contains(pageIso) }
+            val medsTotal = medicationReminders.size
+            val dayMood = moodEntries.firstOrNull { it.isoDate == pageIso }
+
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp),
+                shape = RoundedCornerShape(18.dp),
+                colors = CardDefaults.cardColors(containerColor = CardWhite),
+                border = BorderStroke(1.dp, SandBeige)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    PanoramicMetricPill(
+                        label = "Tarefas",
+                        value = "$tasksDone/$tasksTotal",
+                        accent = RosePrimary,
+                        modifier = Modifier
+                            .weight(1f)
+                            .clickable { onSectionChange(PlannerSection.TAREFAS) }
+                    )
+                    Box(modifier = Modifier.width(1.dp).height(26.dp).background(SandBeige))
+                    PanoramicMetricPill(
+                        label = "Hábitos",
+                        value = "$habitsDone/$habitsTotal",
+                        accent = SageAccent,
+                        modifier = Modifier
+                            .weight(1f)
+                            .clickable { onSectionChange(PlannerSection.HABITOS) }
+                    )
+                    Box(modifier = Modifier.width(1.dp).height(26.dp).background(SandBeige))
+                    PanoramicMetricPill(
+                        label = "Remédios",
+                        value = "$medsTaken/$medsTotal",
+                        accent = MedTeal,
+                        modifier = Modifier
+                            .weight(1f)
+                            .clickable { onSectionChange(PlannerSection.LEMBRETES) }
+                    )
+                    Box(modifier = Modifier.width(1.dp).height(26.dp).background(SandBeige))
+                    PanoramicMetricPill(
+                        label = "Humor",
+                        value = dayMood?.moodEmoji ?: "—",
+                        accent = MoodLilac,
+                        modifier = Modifier
+                            .weight(1f)
+                            .clickable { onSectionChange(PlannerSection.SENTIMENTOS) }
+                    )
+                }
+            }
+        }
+
+        // ==================== BANNER DE TAREFAS ATRASADAS ====================
+        if (overdueCount > 0) {
+            item(key = "overdue_tasks_banner") {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(TodaySoftBg)
+                        .border(1.dp, TodayAmber.copy(alpha = 0.55f), RoundedCornerShape(16.dp))
+                        .clickable { onOpenOverdueModal() }
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.HistoryToggleOff,
+                            contentDescription = null,
+                            tint = TodayAmber,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Column {
+                            Text(
+                                text = "$overdueCount tarefa(s) pendente(s) de dias anteriores",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = TextDark
+                            )
+                            Text(
+                                text = "Toque para escolher ou mover para Hoje / Amanhã",
+                                fontSize = 11.sp,
+                                color = TextMuted
+                            )
+                        }
+                    }
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(9.dp))
+                                .background(TodayAmber)
+                                .clickable { onQuickMoveOverdueToToday() }
+                                .padding(horizontal = 9.dp, vertical = 5.dp)
+                        ) {
+                            Text(
+                                text = "Mover p/ Hoje",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = Color.White
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
         stickyHeader(key = "sections_sticky_bar") {
             Surface(
                 color = BgCream,
@@ -495,6 +746,14 @@ fun SingleDayUnifiedScrollPage(
                     onInputChange = { simpleInputText = it },
                     selectedRecurrence = selectedTaskRecurrence,
                     onSelectRecurrence = { selectedTaskRecurrence = it },
+                    hideCompleted = hideCompletedTasks,
+                    onToggleHideCompleted = { hideCompletedTasks = it },
+                    sortOption = sortOptionTasks,
+                    onSortOptionChange = { sortOptionTasks = it },
+                    onEditItem = { item ->
+                        editingCheckItem = item
+                        quickEditTarget = QuickEditTarget.DAILY_TASK
+                    },
                     items = dailyTasks,
                     onListChanged = onSaveDailyTasks,
                     onClearInput = {
@@ -526,6 +785,11 @@ fun SingleDayUnifiedScrollPage(
                 accentColor = GoldWarm,
                 inputText = simpleInputText,
                 onInputChange = { simpleInputText = it },
+                showFilterSortBar = false,
+                onEditItem = { item ->
+                    editingCheckItem = item
+                    quickEditTarget = QuickEditTarget.HOME_ROUTINE
+                },
                 items = homeRoutines,
                 onListChanged = onSaveHomeRoutines,
                 onClearInput = { simpleInputText = "" }
@@ -788,6 +1052,14 @@ fun SingleDayUnifiedScrollPage(
                 onSelectCategory = { selectedShoppingCat = it },
                 filterCategory = filterShoppingCat,
                 onSelectFilter = { filterShoppingCat = it },
+                hideCompleted = hideCompletedShopping,
+                onToggleHideCompleted = { hideCompletedShopping = it },
+                sortOption = sortOptionShopping,
+                onSortOptionChange = { sortOptionShopping = it },
+                onEditItem = { item ->
+                    editingCheckItem = item
+                    quickEditTarget = QuickEditTarget.SHOPPING_ITEM
+                },
                 categories = shoppingCategories,
                 onOpenNewCategoryDialog = { showNewShoppingCatDialog = true },
                 onDeleteCategory = { catToRemove ->
@@ -834,6 +1106,15 @@ fun SingleDayUnifiedScrollPage(
                 accentColor = SlateBlue,
                 inputText = simpleInputText,
                 onInputChange = { simpleInputText = it },
+                showFilterSortBar = true,
+                hideCompleted = hideCompletedWork,
+                onToggleHideCompleted = { hideCompletedWork = it },
+                sortOption = sortOptionWork,
+                onSortOptionChange = { sortOptionWork = it },
+                onEditItem = { item ->
+                    editingCheckItem = item
+                    quickEditTarget = QuickEditTarget.WORK_TASK
+                },
                 items = workTasks,
                 onListChanged = onSaveWorkTasks,
                 onClearInput = { simpleInputText = "" }
@@ -856,6 +1137,10 @@ fun SingleDayUnifiedScrollPage(
                     medNameInput = ""
                     medDoseInput = ""
                 },
+                onEditMedication = { med ->
+                    editingMedication = med
+                    quickEditTarget = QuickEditTarget.MEDICATION
+                },
                 medications = medicationReminders,
                 onMedicationsChanged = onSaveMedications,
                 scheduledDailyTasks = dailyTasks.filter { it.reminderTime.isNotEmpty() },
@@ -868,6 +1153,407 @@ fun SingleDayUnifiedScrollPage(
                     }
                 }
             )
+        }
+    }
+}
+
+// ==================== COMPONENTES DA ETAPA 3 (RESUMO, FILTRO/ORDENAÇÃO, EDIÇÃO RÁPIDA) ====================
+@Composable
+private fun PanoramicMetricPill(
+    label: String,
+    value: String,
+    accent: Color,
+    modifier: Modifier = Modifier
+) {
+    Column(
+        modifier = modifier.padding(vertical = 2.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Text(
+            text = value,
+            fontSize = 15.sp,
+            fontWeight = FontWeight.Bold,
+            color = accent
+        )
+        Text(
+            text = label,
+            fontSize = 11.sp,
+            color = TextMuted
+        )
+    }
+}
+
+@Composable
+private fun PriorityBadge(priority: Int) {
+    if (priority <= 0) return
+    val (label, bg, fg) = if (priority >= 2) {
+        Triple("Alta", PeriodSoftBg, PeriodCoral)
+    } else {
+        Triple("Média", TodaySoftBg, TodayAmber)
+    }
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(6.dp))
+            .background(bg)
+            .padding(horizontal = 6.dp, vertical = 2.dp)
+    ) {
+        Text(
+            text = label,
+            fontSize = 10.sp,
+            fontWeight = FontWeight.Bold,
+            color = fg
+        )
+    }
+}
+
+@Composable
+private fun ListFilterAndSortBar(
+    accentColor: Color,
+    hideCompleted: Boolean,
+    onToggleHideCompleted: (Boolean) -> Unit,
+    sortOption: ListSortOption,
+    onSortOptionChange: (ListSortOption) -> Unit,
+    completedCount: Int
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp)
+            .horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        FilterChip(
+            selected = hideCompleted,
+            onClick = { onToggleHideCompleted(!hideCompleted) },
+            leadingIcon = {
+                Icon(
+                    imageVector = if (hideCompleted) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                    contentDescription = null,
+                    modifier = Modifier.size(15.dp)
+                )
+            },
+            label = {
+                Text(
+                    text = if (hideCompleted) "Ocultando ($completedCount)" else "Ocultar concluídos",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            },
+            shape = RoundedCornerShape(12.dp),
+            colors = FilterChipDefaults.filterChipColors(
+                containerColor = CardWhite,
+                selectedContainerColor = accentColor,
+                selectedLabelColor = Color.White,
+                selectedLeadingIconColor = Color.White
+            )
+        )
+
+        Box(modifier = Modifier.width(1.dp).height(20.dp).background(SandBeige))
+
+        ListSortOption.entries.forEach { option ->
+            val isSelected = sortOption == option
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(if (isSelected) accentColor.copy(alpha = 0.16f) else CardWhite)
+                    .border(
+                        1.dp,
+                        if (isSelected) accentColor else SandBeige,
+                        RoundedCornerShape(10.dp)
+                    )
+                    .clickable { onSortOptionChange(option) }
+                    .padding(horizontal = 9.dp, vertical = 6.dp)
+            ) {
+                Text(
+                    text = option.label,
+                    fontSize = 11.sp,
+                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                    color = if (isSelected) accentColor else TextMuted
+                )
+            }
+        }
+    }
+}
+
+private fun applyFilterAndSort(
+    source: List<CheckItem>,
+    hideCompleted: Boolean,
+    sortOption: ListSortOption
+): List<CheckItem> {
+    val filtered = if (hideCompleted) source.filter { !it.isDone } else source
+    return when (sortOption) {
+        ListSortOption.DEFAULT -> filtered
+        ListSortOption.TIME -> filtered.sortedWith(
+            compareBy<CheckItem> { it.reminderTime.isEmpty() }
+                .thenBy { it.reminderTime }
+        )
+        ListSortOption.PRIORITY -> filtered.sortedByDescending { it.priority }
+    }
+}
+
+@Composable
+private fun QuickEditItemModal(
+    target: QuickEditTarget,
+    checkItem: CheckItem?,
+    medicationItem: MedicationReminderItem?,
+    shoppingCategories: List<String>,
+    onDismiss: () -> Unit,
+    onSaveCheckItem: (CheckItem) -> Unit,
+    onSaveMedication: (MedicationReminderItem) -> Unit
+) {
+    val context = LocalContext.current
+    val accent = when (target) {
+        QuickEditTarget.DAILY_TASK -> RosePrimary
+        QuickEditTarget.SHOPPING_ITEM -> Color(0xFFD1889E)
+        QuickEditTarget.HOME_ROUTINE -> GoldWarm
+        QuickEditTarget.WORK_TASK -> SlateBlue
+        QuickEditTarget.MEDICATION -> MedTeal
+    }
+
+    val titleLabel = when (target) {
+        QuickEditTarget.DAILY_TASK -> "Editar Tarefa"
+        QuickEditTarget.SHOPPING_ITEM -> "Editar Item de Compra"
+        QuickEditTarget.HOME_ROUTINE -> "Editar Rotina da Casa"
+        QuickEditTarget.WORK_TASK -> "Editar Demanda de Trabalho"
+        QuickEditTarget.MEDICATION -> "Editar Medicação"
+    }
+
+    var textValue by remember {
+        mutableStateOf(
+            if (target == QuickEditTarget.MEDICATION) medicationItem?.name.orEmpty()
+            else checkItem?.text.orEmpty()
+        )
+    }
+    var tagOrDoseValue by remember {
+        mutableStateOf(
+            if (target == QuickEditTarget.MEDICATION) medicationItem?.dosageOrNote.orEmpty()
+            else checkItem?.tag.orEmpty()
+        )
+    }
+    var priorityValue by remember { mutableIntStateOf(checkItem?.priority ?: 0) }
+    var reminderTimeValue by remember { mutableStateOf(checkItem?.reminderTime.orEmpty()) }
+    var medHourValue by remember { mutableIntStateOf(medicationItem?.hour ?: 8) }
+    var medMinuteValue by remember { mutableIntStateOf(medicationItem?.minute ?: 0) }
+
+    Dialog(onDismissRequest = onDismiss) {
+        Card(
+            shape = RoundedCornerShape(22.dp),
+            colors = CardDefaults.cardColors(containerColor = CardWhite),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Rounded.Edit, contentDescription = null, tint = accent, modifier = Modifier.size(20.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(text = titleLabel, fontSize = 17.sp, fontWeight = FontWeight.Bold, color = TextDark)
+                    }
+                    IconButton(onClick = onDismiss, modifier = Modifier.size(28.dp)) {
+                        Icon(Icons.Rounded.Close, contentDescription = "Fechar", tint = TextMuted)
+                    }
+                }
+
+                OutlinedTextField(
+                    value = textValue,
+                    onValueChange = { textValue = it },
+                    label = { Text(if (target == QuickEditTarget.MEDICATION) "Nome do medicamento" else "Descrição") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = accent,
+                        unfocusedBorderColor = SandBeige
+                    )
+                )
+
+                if (target == QuickEditTarget.SHOPPING_ITEM) {
+                    Text("Categoria:", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = TextMuted)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        shoppingCategories.forEach { cat ->
+                            val selected = tagOrDoseValue.equals(cat, ignoreCase = true)
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(if (selected) accent else BgCream)
+                                    .clickable { tagOrDoseValue = cat }
+                                    .padding(horizontal = 10.dp, vertical = 6.dp)
+                            ) {
+                                Text(
+                                    text = cat,
+                                    fontSize = 12.sp,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                    color = if (selected) Color.White else TextDark
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    OutlinedTextField(
+                        value = tagOrDoseValue,
+                        onValueChange = { tagOrDoseValue = it },
+                        label = {
+                            Text(
+                                when (target) {
+                                    QuickEditTarget.MEDICATION -> "Dose / Observação"
+                                    QuickEditTarget.WORK_TASK -> "Etiqueta (ex: Reunião, Urgente)"
+                                    QuickEditTarget.HOME_ROUTINE -> "Turno / Frequência (ex: Manhã)"
+                                    else -> "Etiqueta / Nota curta (opcional)"
+                                }
+                            )
+                        },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = accent,
+                            unfocusedBorderColor = SandBeige
+                        )
+                    )
+                }
+
+                if (target != QuickEditTarget.MEDICATION) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("Prioridade:", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = TextMuted)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            listOf(0 to "Normal", 1 to "Média", 2 to "Alta").forEach { (prioCode, prioLabel) ->
+                                val isSelected = priorityValue == prioCode
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(if (isSelected) accent else BgCream)
+                                        .border(1.dp, if (isSelected) accent else SandBeige, RoundedCornerShape(10.dp))
+                                        .clickable { priorityValue = prioCode }
+                                        .padding(vertical = 8.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = prioLabel,
+                                        fontSize = 12.sp,
+                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                        color = if (isSelected) Color.White else TextDark
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (target == QuickEditTarget.DAILY_TASK || target == QuickEditTarget.MEDICATION) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(BgCream)
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Rounded.Alarm, contentDescription = null, tint = accent, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = if (target == QuickEditTarget.MEDICATION) {
+                                    String.format("Horário: %02d:%02d", medHourValue, medMinuteValue)
+                                } else if (reminderTimeValue.isNotEmpty()) {
+                                    "Lembrete: $reminderTimeValue"
+                                } else {
+                                    "Sem horário definido"
+                                },
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = TextDark
+                            )
+                        }
+
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            TextButton(
+                                onClick = {
+                                    val initH = if (target == QuickEditTarget.MEDICATION) medHourValue
+                                    else reminderTimeValue.split(":").getOrNull(0)?.toIntOrNull() ?: LocalTime.now().hour
+                                    val initM = if (target == QuickEditTarget.MEDICATION) medMinuteValue
+                                    else reminderTimeValue.split(":").getOrNull(1)?.toIntOrNull() ?: LocalTime.now().minute
+
+                                    TimePickerDialog(
+                                        context,
+                                        { _, h, m ->
+                                            if (target == QuickEditTarget.MEDICATION) {
+                                                medHourValue = h
+                                                medMinuteValue = m
+                                            } else {
+                                                reminderTimeValue = String.format("%02d:%02d", h, m)
+                                            }
+                                        },
+                                        initH,
+                                        initM,
+                                        true
+                                    ).show()
+                                }
+                            ) {
+                                Text("Alterar", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = accent)
+                            }
+
+                            if (target == QuickEditTarget.DAILY_TASK && reminderTimeValue.isNotEmpty()) {
+                                TextButton(onClick = { reminderTimeValue = "" }) {
+                                    Text("Limpar", fontSize = 12.sp, color = PeriodCoral)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End
+                ) {
+                    TextButton(onClick = onDismiss) {
+                        Text("Cancelar", color = TextMuted)
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Button(
+                        onClick = {
+                            if (textValue.isNotBlank()) {
+                                if (target == QuickEditTarget.MEDICATION && medicationItem != null) {
+                                    onSaveMedication(
+                                        medicationItem.copy(
+                                            name = textValue.trim(),
+                                            dosageOrNote = tagOrDoseValue.trim(),
+                                            hour = medHourValue,
+                                            minute = medMinuteValue
+                                        )
+                                    )
+                                } else if (checkItem != null) {
+                                    onSaveCheckItem(
+                                        checkItem.copy(
+                                            text = textValue.trim(),
+                                            tag = tagOrDoseValue.trim(),
+                                            priority = priorityValue,
+                                            reminderTime = reminderTimeValue
+                                        )
+                                    )
+                                }
+                            }
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = accent),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Text("Salvar alterações", fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
         }
     }
 }
@@ -1381,7 +2067,7 @@ fun FormatToggleChip(
     }
 }
 
-// ==================== TAREFAS DO DIA COM RECORRÊNCIA + SININHO DE LEMBRETE ====================
+// ==================== TAREFAS DO DIA COM RECORRÊNCIA + SININHO + EDIÇÃO + FILTRO/ORDENAÇÃO ====================
 fun LazyListScope.dailyTasksWithRemindersItems(
     context: Context,
     storage: PlannerStorage,
@@ -1392,10 +2078,17 @@ fun LazyListScope.dailyTasksWithRemindersItems(
     onInputChange: (String) -> Unit,
     selectedRecurrence: TaskRecurrence,
     onSelectRecurrence: (TaskRecurrence) -> Unit,
+    hideCompleted: Boolean,
+    onToggleHideCompleted: (Boolean) -> Unit,
+    sortOption: ListSortOption,
+    onSortOptionChange: (ListSortOption) -> Unit,
+    onEditItem: (CheckItem) -> Unit,
     items: MutableList<CheckItem>,
     onListChanged: () -> Unit,
     onClearInput: () -> Unit
 ) {
+    val visibleItems = applyFilterAndSort(items, hideCompleted, sortOption)
+
     item(key = "daily_task_input_card") {
         Card(
             modifier = Modifier
@@ -1500,7 +2193,18 @@ fun LazyListScope.dailyTasksWithRemindersItems(
         }
     }
 
-    items(items, key = { it.id }) { item ->
+    item(key = "daily_tasks_filter_sort_bar") {
+        ListFilterAndSortBar(
+            accentColor = accentColor,
+            hideCompleted = hideCompleted,
+            onToggleHideCompleted = onToggleHideCompleted,
+            sortOption = sortOption,
+            onSortOptionChange = onSortOptionChange,
+            completedCount = items.count { it.isDone }
+        )
+    }
+
+    items(visibleItems, key = { it.id }) { item ->
         val recObj = TaskRecurrence.fromCode(item.recurrenceCode)
         Card(
             modifier = Modifier.padding(horizontal = 16.dp),
@@ -1511,7 +2215,7 @@ fun LazyListScope.dailyTasksWithRemindersItems(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                    .padding(start = 8.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Checkbox(
@@ -1535,9 +2239,20 @@ fun LazyListScope.dailyTasksWithRemindersItems(
                         color = if (item.isDone) TextMuted else TextDark,
                         textDecoration = if (item.isDone) TextDecoration.LineThrough else TextDecoration.None
                     )
-                    if (item.reminderTime.isNotEmpty() || recObj != TaskRecurrence.NONE) {
+                    if (item.tag.isNotEmpty()) {
+                        Text(
+                            text = item.tag,
+                            fontSize = 11.sp,
+                            color = TextMuted
+                        )
+                    }
+                    if (item.reminderTime.isNotEmpty() || recObj != TaskRecurrence.NONE || item.priority > 0) {
                         Spacer(modifier = Modifier.height(3.dp))
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            PriorityBadge(item.priority)
                             if (recObj != TaskRecurrence.NONE) {
                                 Row(
                                     modifier = Modifier
@@ -1579,6 +2294,18 @@ fun LazyListScope.dailyTasksWithRemindersItems(
                 }
 
                 IconButton(
+                    onClick = { onEditItem(item) },
+                    modifier = Modifier.size(30.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Edit,
+                        contentDescription = "Editar tarefa",
+                        tint = accentColor,
+                        modifier = Modifier.size(17.dp)
+                    )
+                }
+
+                IconButton(
                     onClick = {
                         if (item.reminderTime.isNotEmpty()) {
                             ReminderScheduler.cancelReminder(context, item.id)
@@ -1613,13 +2340,13 @@ fun LazyListScope.dailyTasksWithRemindersItems(
                             ).show()
                         }
                     },
-                    modifier = Modifier.size(34.dp)
+                    modifier = Modifier.size(30.dp)
                 ) {
                     Icon(
                         imageVector = if (item.reminderTime.isNotEmpty()) Icons.Rounded.NotificationsActive else Icons.Rounded.NotificationsNone,
                         contentDescription = "Definir lembrete",
                         tint = if (item.reminderTime.isNotEmpty()) RosePrimary else TextMuted,
-                        modifier = Modifier.size(20.dp)
+                        modifier = Modifier.size(18.dp)
                     )
                 }
 
@@ -1636,9 +2363,9 @@ fun LazyListScope.dailyTasksWithRemindersItems(
                         items.remove(item)
                         onListChanged()
                     },
-                    modifier = Modifier.size(34.dp)
+                    modifier = Modifier.size(30.dp)
                 ) {
-                    Icon(Icons.Rounded.DeleteOutline, contentDescription = "Remover", tint = TextMuted, modifier = Modifier.size(20.dp))
+                    Icon(Icons.Rounded.DeleteOutline, contentDescription = "Remover", tint = TextMuted, modifier = Modifier.size(18.dp))
                 }
             }
         }
@@ -1657,6 +2384,7 @@ fun LazyListScope.medicationRemindersItems(
     medMinute: Int,
     onTimePicked: (Int, Int) -> Unit,
     onClearInputs: () -> Unit,
+    onEditMedication: (MedicationReminderItem) -> Unit,
     medications: MutableList<MedicationReminderItem>,
     onMedicationsChanged: () -> Unit,
     scheduledDailyTasks: List<CheckItem>,
@@ -1826,7 +2554,7 @@ fun LazyListScope.medicationRemindersItems(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                    .padding(start = 8.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Checkbox(
@@ -1863,7 +2591,9 @@ fun LazyListScope.medicationRemindersItems(
                             fontSize = 14.sp,
                             fontWeight = FontWeight.Bold,
                             color = if (isTakenOnPageDate) TextMuted else TextDark,
-                            textDecoration = if (isTakenOnPageDate) TextDecoration.LineThrough else TextDecoration.None
+                            textDecoration = if (isTakenOnPageDate) TextDecoration.LineThrough else TextDecoration.None,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                     if (med.dosageOrNote.isNotEmpty()) {
@@ -1874,6 +2604,18 @@ fun LazyListScope.medicationRemindersItems(
                             modifier = Modifier.padding(top = 2.dp)
                         )
                     }
+                }
+
+                IconButton(
+                    onClick = { onEditMedication(med) },
+                    modifier = Modifier.size(30.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Edit,
+                        contentDescription = "Editar medicação",
+                        tint = MedTeal,
+                        modifier = Modifier.size(16.dp)
+                    )
                 }
 
                 Switch(
@@ -1909,7 +2651,7 @@ fun LazyListScope.medicationRemindersItems(
                         medications.remove(med)
                         onMedicationsChanged()
                     },
-                    modifier = Modifier.size(30.dp)
+                    modifier = Modifier.size(28.dp)
                 ) {
                     Icon(Icons.Rounded.Close, contentDescription = "Remover medicação", tint = TextMuted, modifier = Modifier.size(16.dp))
                 }
@@ -2198,16 +2940,28 @@ fun LazyListScope.undatedTasksBlockItem(
     }
 }
 
-// ==================== CHECKLISTS SIMPLES, COMPRAS, HÁBITOS E NOTAS ====================
+// ==================== CHECKLISTS SIMPLES (CASA & TRABALHO), COMPRAS, HÁBITOS E NOTAS ====================
 fun LazyListScope.simpleChecklistItems(
     placeholder: String,
     accentColor: Color,
     inputText: String,
     onInputChange: (String) -> Unit,
+    showFilterSortBar: Boolean = false,
+    hideCompleted: Boolean = false,
+    onToggleHideCompleted: (Boolean) -> Unit = {},
+    sortOption: ListSortOption = ListSortOption.DEFAULT,
+    onSortOptionChange: (ListSortOption) -> Unit = {},
+    onEditItem: (CheckItem) -> Unit = {},
     items: MutableList<CheckItem>,
     onListChanged: () -> Unit,
     onClearInput: () -> Unit
 ) {
+    val visibleItems = if (showFilterSortBar) {
+        applyFilterAndSort(items, hideCompleted, sortOption)
+    } else {
+        items.toList()
+    }
+
     item(key = "simple_input") {
         Row(
             modifier = Modifier
@@ -2247,7 +3001,20 @@ fun LazyListScope.simpleChecklistItems(
         }
     }
 
-    items(items, key = { it.id }) { item ->
+    if (showFilterSortBar) {
+        item(key = "simple_filter_sort_bar") {
+            ListFilterAndSortBar(
+                accentColor = accentColor,
+                hideCompleted = hideCompleted,
+                onToggleHideCompleted = onToggleHideCompleted,
+                sortOption = sortOption,
+                onSortOptionChange = onSortOptionChange,
+                completedCount = items.count { it.isDone }
+            )
+        }
+    }
+
+    items(visibleItems, key = { it.id }) { item ->
         Card(
             modifier = Modifier.padding(horizontal = 16.dp),
             shape = RoundedCornerShape(16.dp),
@@ -2257,7 +3024,7 @@ fun LazyListScope.simpleChecklistItems(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                    .padding(start = 10.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Checkbox(
@@ -2278,21 +3045,45 @@ fun LazyListScope.simpleChecklistItems(
                         color = if (item.isDone) TextMuted else TextDark,
                         textDecoration = if (item.isDone) TextDecoration.LineThrough else TextDecoration.None
                     )
-                    if (item.tag.isNotEmpty()) {
-                        Text(
-                            text = item.tag,
-                            fontSize = 11.sp,
-                            color = accentColor,
-                            fontWeight = FontWeight.SemiBold
-                        )
+                    if (item.tag.isNotEmpty() || item.priority > 0) {
+                        Spacer(modifier = Modifier.height(3.dp))
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            PriorityBadge(item.priority)
+                            if (item.tag.isNotEmpty()) {
+                                Text(
+                                    text = item.tag,
+                                    fontSize = 11.sp,
+                                    color = accentColor,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
                     }
                 }
 
-                IconButton(onClick = {
-                    items.remove(item)
-                    onListChanged()
-                }) {
-                    Icon(Icons.Rounded.DeleteOutline, contentDescription = "Remover", tint = TextMuted, modifier = Modifier.size(20.dp))
+                IconButton(
+                    onClick = { onEditItem(item) },
+                    modifier = Modifier.size(32.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Edit,
+                        contentDescription = "Editar",
+                        tint = accentColor,
+                        modifier = Modifier.size(17.dp)
+                    )
+                }
+
+                IconButton(
+                    onClick = {
+                        items.remove(item)
+                        onListChanged()
+                    },
+                    modifier = Modifier.size(32.dp)
+                ) {
+                    Icon(Icons.Rounded.DeleteOutline, contentDescription = "Remover", tint = TextMuted, modifier = Modifier.size(19.dp))
                 }
             }
         }
@@ -2308,14 +3099,21 @@ fun LazyListScope.shoppingItems(
     onSelectCategory: (String) -> Unit,
     filterCategory: String,
     onSelectFilter: (String) -> Unit,
+    hideCompleted: Boolean,
+    onToggleHideCompleted: (Boolean) -> Unit,
+    sortOption: ListSortOption,
+    onSortOptionChange: (ListSortOption) -> Unit,
+    onEditItem: (CheckItem) -> Unit,
     categories: List<String>,
     onOpenNewCategoryDialog: () -> Unit,
     onDeleteCategory: (String) -> Unit,
     items: MutableList<CheckItem>,
     onListChanged: () -> Unit
 ) {
-    val filteredItems = if (filterCategory == "Todas") items.toList()
+    val categoryFiltered = if (filterCategory == "Todas") items.toList()
     else items.filter { it.tag.equals(filterCategory, ignoreCase = true) }
+
+    val filteredItems = applyFilterAndSort(categoryFiltered, hideCompleted, sortOption)
 
     item(key = "shopping_input_card") {
         Card(
@@ -2413,10 +3211,21 @@ fun LazyListScope.shoppingItems(
         }
     }
 
+    item(key = "shopping_filter_sort_bar") {
+        ListFilterAndSortBar(
+            accentColor = accentColor,
+            hideCompleted = hideCompleted,
+            onToggleHideCompleted = onToggleHideCompleted,
+            sortOption = sortOption,
+            onSortOptionChange = onSortOptionChange,
+            completedCount = categoryFiltered.count { it.isDone }
+        )
+    }
+
     if (filteredItems.isEmpty()) {
         item(key = "shopping_empty") {
             Text(
-                text = "Nenhum item nesta categoria.",
+                text = "Nenhum item nesta visualização.",
                 fontSize = 13.sp,
                 color = TextMuted,
                 textAlign = TextAlign.Center,
@@ -2437,7 +3246,7 @@ fun LazyListScope.shoppingItems(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                    .padding(start = 10.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Checkbox(
@@ -2458,28 +3267,52 @@ fun LazyListScope.shoppingItems(
                         color = if (item.isDone) TextMuted else TextDark,
                         textDecoration = if (item.isDone) TextDecoration.LineThrough else TextDecoration.None
                     )
-                    if (item.tag.isNotEmpty()) {
-                        Box(
-                            modifier = Modifier
-                                .padding(top = 2.dp)
-                                .clip(RoundedCornerShape(6.dp))
-                                .background(accentColor.copy(alpha = 0.14f))
-                                .padding(horizontal = 7.dp, vertical = 2.dp)
+                    if (item.tag.isNotEmpty() || item.priority > 0) {
+                        Spacer(modifier = Modifier.height(3.dp))
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text(
-                                text = item.tag,
-                                fontSize = 10.sp,
-                                color = accentColor,
-                                fontWeight = FontWeight.Bold
-                            )
+                            PriorityBadge(item.priority)
+                            if (item.tag.isNotEmpty()) {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(accentColor.copy(alpha = 0.14f))
+                                        .padding(horizontal = 7.dp, vertical = 2.dp)
+                                ) {
+                                    Text(
+                                        text = item.tag,
+                                        fontSize = 10.sp,
+                                        color = accentColor,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            }
                         }
                     }
                 }
-                IconButton(onClick = {
-                    items.remove(item)
-                    onListChanged()
-                }) {
-                    Icon(Icons.Rounded.DeleteOutline, contentDescription = "Remover", tint = TextMuted, modifier = Modifier.size(20.dp))
+
+                IconButton(
+                    onClick = { onEditItem(item) },
+                    modifier = Modifier.size(32.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Edit,
+                        contentDescription = "Editar item",
+                        tint = accentColor,
+                        modifier = Modifier.size(17.dp)
+                    )
+                }
+
+                IconButton(
+                    onClick = {
+                        items.remove(item)
+                        onListChanged()
+                    },
+                    modifier = Modifier.size(32.dp)
+                ) {
+                    Icon(Icons.Rounded.DeleteOutline, contentDescription = "Remover", tint = TextMuted, modifier = Modifier.size(19.dp))
                 }
             }
         }
