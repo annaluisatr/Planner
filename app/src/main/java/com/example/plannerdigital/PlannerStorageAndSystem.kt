@@ -6,6 +6,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
+import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -206,19 +207,18 @@ class PlannerReminderReceiver : BroadcastReceiver() {
 object ReminderScheduler {
     fun computeNextTrigger(med: MedicationReminderItem, now: LocalDateTime = LocalDateTime.now(), forceNext: Boolean = false): LocalDateTime? {
         val type = MedicationScheduleType.fromCode(med.scheduleTypeCode)
-        val startDate = runCatching { LocalDate.parse(med.startDateIso) }.getOrNull() ?: now.toLocalDate()
+        val parsedStart = runCatching { LocalDate.parse(med.startDateIso) }.getOrNull() ?: now.toLocalDate()
         val threshold = if (forceNext) now.plusMinutes(1) else now
 
         if (type == MedicationScheduleType.INTERVAL_HOURS) {
             val stepHours = med.intervalHours.coerceIn(1, 24).toLong()
-            var candidate = LocalDateTime.of(startDate, LocalTime.of(med.hour, med.minute))
-            if (!candidate.isAfter(threshold)) {
-                val diffHours = ChronoUnit.HOURS.between(candidate, threshold)
-                val stepsToAdd = (diffHours / stepHours) + 1
-                candidate = candidate.plusHours(stepsToAdd * stepHours)
-                while (!candidate.isAfter(threshold)) {
-                    candidate = candidate.plusHours(stepHours)
-                }
+            val anchorDate = if (parsedStart.isAfter(now.toLocalDate())) parsedStart else now.toLocalDate()
+            var candidate = LocalDateTime.of(anchorDate, LocalTime.of(med.hour, med.minute))
+            while (candidate.isAfter(threshold.plusHours(stepHours))) {
+                candidate = candidate.minusHours(stepHours)
+            }
+            while (!candidate.isAfter(threshold)) {
+                candidate = candidate.plusHours(stepHours)
             }
             return candidate
         }
@@ -427,13 +427,13 @@ object PlannerPdfExporter {
         cycleDayLogs: Map<String, CycleDayLog>,
         autoCycleLength: Int
     ) {
+        val pdf = PdfDocument()
         try {
             val localePt = Locale("pt", "BR")
             val monthName = yearMonth.month.getDisplayName(TextStyle.FULL, localePt)
                 .replaceFirstChar { it.uppercase() }
             val monthPrefix = yearMonth.toString()
 
-            val pdf = PdfDocument()
             val pageInfo = PdfDocument.PageInfo.Builder(595, 842, 1).create()
             var page = pdf.startPage(pageInfo)
             var canvas: Canvas = page.canvas
@@ -604,7 +604,6 @@ object PlannerPdfExporter {
             FileOutputStream(outFile).use { fos ->
                 pdf.writeTo(fos)
             }
-            pdf.close()
 
             val uri = FileProvider.getUriForFile(
                 context,
@@ -614,11 +613,24 @@ object PlannerPdfExporter {
             val shareIntent = Intent(Intent.ACTION_SEND).apply {
                 type = "application/pdf"
                 putExtra(Intent.EXTRA_STREAM, uri)
+                clipData = ClipData.newRawUri("MeuPlanner_${yearMonth}.pdf", uri)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
-            context.startActivity(Intent.createChooser(shareIntent, "Compartilhar ou Salvar PDF"))
-        } catch (_: Exception) {
-            Toast.makeText(context, "Não foi possível gerar o PDF agora.", Toast.LENGTH_LONG).show()
+            val chooser = Intent.createChooser(shareIntent, "Compartilhar ou Salvar PDF").apply {
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                if (context !is FragmentActivity) {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+            }
+            context.startActivity(chooser)
+        } catch (e: Exception) {
+            Toast.makeText(
+                context,
+                "Erro ao gerar PDF: ${e.localizedMessage ?: "tente novamente"}",
+                Toast.LENGTH_LONG
+            ).show()
+        } finally {
+            runCatching { pdf.close() }
         }
     }
 }
@@ -789,6 +801,8 @@ class PlannerStorage(private val context: Context) {
     fun saveRecurringRules(rules: List<RecurringTaskRule>) {
         val arr = JSONArray()
         rules.forEach { r ->
+            val exclArr = JSONArray()
+            r.excludedDatesIso.forEach { exclArr.put(it) }
             arr.put(
                 JSONObject().apply {
                     put("id", r.id)
@@ -796,6 +810,7 @@ class PlannerStorage(private val context: Context) {
                     put("recurrence", r.recurrence.code)
                     put("startDateIso", r.startDateIso)
                     put("isPaused", r.isPaused)
+                    put("excludedDatesIso", exclArr)
                 }
             )
         }
@@ -808,12 +823,15 @@ class PlannerStorage(private val context: Context) {
             val arr = JSONArray(raw)
             List(arr.length()) { i ->
                 val obj = arr.getJSONObject(i)
+                val exclJson = obj.optJSONArray("excludedDatesIso") ?: JSONArray()
+                val excluded = List(exclJson.length()) { idx -> exclJson.getString(idx) }
                 RecurringTaskRule(
                     id = obj.optLong("id", System.nanoTime() + i),
                     text = obj.getString("text"),
                     recurrence = TaskRecurrence.fromCode(obj.optString("recurrence", "")),
                     startDateIso = obj.optString("startDateIso", LocalDate.now().toString()),
-                    isPaused = obj.optBoolean("isPaused", false)
+                    isPaused = obj.optBoolean("isPaused", false),
+                    excludedDatesIso = excluded
                 )
             }
         } catch (_: Exception) {
@@ -821,27 +839,73 @@ class PlannerStorage(private val context: Context) {
         }
     }
 
-    fun getTasksForDateWithRecurrence(date: LocalDate, defaultToday: List<CheckItem>): List<CheckItem> {
+    fun excludeDateFromRecurringRule(ruleId: Long, date: LocalDate) {
+        val iso = date.toString()
+        val updated = loadRecurringRules().map { rule ->
+            if (rule.id == ruleId && !rule.excludedDatesIso.contains(iso)) {
+                rule.copy(excludedDatesIso = rule.excludedDatesIso + iso)
+            } else {
+                rule
+            }
+        }
+        saveRecurringRules(updated)
+    }
+
+    private fun ruleAppliesToDate(rule: RecurringTaskRule, date: LocalDate): Boolean {
+        if (rule.isPaused) return false
+        if (rule.excludedDatesIso.contains(date.toString())) return false
+        val startDate = runCatching { LocalDate.parse(rule.startDateIso) }.getOrNull() ?: return false
+        if (date.isBefore(startDate)) return false
+        return when (rule.recurrence) {
+            TaskRecurrence.NONE -> false
+            TaskRecurrence.DAILY -> true
+            TaskRecurrence.WEEKDAYS -> date.dayOfWeek != DayOfWeek.SATURDAY && date.dayOfWeek != DayOfWeek.SUNDAY
+            TaskRecurrence.WEEKLY -> date.dayOfWeek == startDate.dayOfWeek
+            TaskRecurrence.MONTHLY -> date.dayOfMonth == startDate.dayOfMonth
+        }
+    }
+
+    /**
+     * Somente leitura: ideal para chamadas dentro de `remember` no Compose sem gravar no disco.
+     */
+    fun previewTasksForDate(date: LocalDate, defaultToday: List<CheckItem> = emptyList()): List<CheckItem> {
         val key = "daily_tasks_$date"
         val existing = loadCheckList(key, defaultToday).toMutableList()
-        val rules = loadRecurringRules().filter { !it.isPaused }
-        var modified = false
+        val rules = loadRecurringRules()
 
         rules.forEach { rule ->
-            val startDate = runCatching { LocalDate.parse(rule.startDateIso) }.getOrNull() ?: return@forEach
-            if (!date.isBefore(startDate)) {
-                val matches = when (rule.recurrence) {
-                    TaskRecurrence.NONE -> false
-                    TaskRecurrence.DAILY -> true
-                    TaskRecurrence.WEEKDAYS -> date.dayOfWeek != DayOfWeek.SATURDAY && date.dayOfWeek != DayOfWeek.SUNDAY
-                    TaskRecurrence.WEEKLY -> date.dayOfWeek == startDate.dayOfWeek
-                    TaskRecurrence.MONTHLY -> date.dayOfMonth == startDate.dayOfMonth
-                }
+            if (ruleAppliesToDate(rule, date)) {
                 val alreadyExists = existing.any {
                     (it.recurringRuleId != null && it.recurringRuleId == rule.id) ||
                         (it.recurringRuleId == null && it.text.equals(rule.text, ignoreCase = true))
                 }
-                if (matches && !alreadyExists) {
+                if (!alreadyExists) {
+                    existing.add(
+                        CheckItem(
+                            text = rule.text,
+                            recurrenceCode = rule.recurrence.code,
+                            recurringRuleId = rule.id
+                        )
+                    )
+                }
+            }
+        }
+        return existing
+    }
+
+    fun getTasksForDateWithRecurrence(date: LocalDate, defaultToday: List<CheckItem>): List<CheckItem> {
+        val key = "daily_tasks_$date"
+        val existing = loadCheckList(key, defaultToday).toMutableList()
+        val rules = loadRecurringRules()
+        var modified = false
+
+        rules.forEach { rule ->
+            if (ruleAppliesToDate(rule, date)) {
+                val alreadyExists = existing.any {
+                    (it.recurringRuleId != null && it.recurringRuleId == rule.id) ||
+                        (it.recurringRuleId == null && it.text.equals(rule.text, ignoreCase = true))
+                }
+                if (!alreadyExists) {
                     existing.add(
                         CheckItem(
                             text = rule.text,
@@ -869,8 +933,16 @@ class PlannerStorage(private val context: Context) {
         srcList.removeAll { it.id == task.id }
         saveCheckList(srcKey, srcList)
 
+        if (task.recurringRuleId != null) {
+            excludeDateFromRecurringRule(task.recurringRuleId, sourceDate)
+        }
+
         val dstList = loadCheckList(dstKey, emptyList()).toMutableList()
-        val movedTask = task.copy(id = System.nanoTime())
+        val movedTask = task.copy(
+            id = System.nanoTime(),
+            recurrenceCode = "",
+            recurringRuleId = null
+        )
         dstList.add(movedTask)
         saveCheckList(dstKey, dstList)
 
@@ -1154,8 +1226,9 @@ class PlannerStorage(private val context: Context) {
 
         val photosObj = JSONObject()
         val photosDir = DiaryPhotoStorage.getPhotosDir(context)
+        val maxSinglePhotoBytes = 1_500_000L
         photosDir.listFiles()?.forEach { file ->
-            if (file.isFile) {
+            if (file.isFile && file.length() <= maxSinglePhotoBytes) {
                 runCatching {
                     val bytes = file.readBytes()
                     photosObj.put(file.name, Base64.encodeToString(bytes, Base64.NO_WRAP))
@@ -1166,7 +1239,7 @@ class PlannerStorage(private val context: Context) {
         root.put("strings", stringsObj)
         root.put("stringSets", stringSetsObj)
         root.put("diaryPhotosBase64", photosObj)
-        return root.toString(2)
+        return root.toString()
     }
 
     fun importAllFromJson(rawJson: String): Boolean {
@@ -1366,20 +1439,14 @@ class PlannerStorage(private val context: Context) {
     }
 
     fun hasDailyTasksForDate(date: LocalDate): Boolean {
-        val raw = prefs.getString("daily_tasks_$date", null) ?: return false
-        return try {
-            JSONArray(raw).length() > 0
-        } catch (_: Exception) {
-            false
-        }
+        return previewTasksForDate(date).isNotEmpty()
     }
 
     fun countTasksInMonth(yearMonth: YearMonth): Int {
         var total = 0
         for (day in 1..yearMonth.lengthOfMonth()) {
             val date = yearMonth.atDay(day)
-            val raw = prefs.getString("daily_tasks_$date", null) ?: continue
-            total += runCatching { JSONArray(raw).length() }.getOrDefault(0)
+            total += previewTasksForDate(date).size
         }
         return total
     }
