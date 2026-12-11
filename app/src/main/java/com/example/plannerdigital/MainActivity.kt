@@ -2,10 +2,14 @@ package com.example.plannerdigital
 
 import android.Manifest
 import android.app.Activity
+import android.app.AlarmManager
+import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -200,6 +204,28 @@ fun PlannerSecurityGate(content: @Composable () -> Unit) {
     }
 }
 
+private fun scanPastPendingTasks(storage: PlannerStorage, lookbackDays: Int = 30): List<PastPendingTask> {
+    val today = LocalDate.now()
+    val result = mutableListOf<PastPendingTask>()
+    for (offset in 1..lookbackDays) {
+        val date = today.minusDays(offset.toLong())
+        val tasks = storage.loadCheckList("daily_tasks_$date", emptyList())
+        tasks.filter { !it.isDone }.forEach { pending ->
+            result.add(PastPendingTask(sourceDate = date, item = pending))
+        }
+    }
+    return result
+}
+
+private fun canScheduleExactAlarmsCompat(context: Context): Boolean {
+    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        val am = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager
+        am?.canScheduleExactAlarms() ?: true
+    } else {
+        true
+    }
+}
+
 @Composable
 fun PlannerMainScreen(
     initialSectionName: String? = null,
@@ -211,6 +237,8 @@ fun PlannerMainScreen(
 
     var showBackupDialog by remember { mutableStateOf(false) }
     var showSearchDialog by remember { mutableStateOf(false) }
+    var showRecurrenceAndAlarmDialog by remember { mutableStateOf(false) }
+    var showOverdueModal by remember { mutableStateOf(false) }
     var isBiometricEnabled by remember { mutableStateOf(storage.isBiometricLockEnabled()) }
 
     var selectedDate by remember { mutableStateOf(LocalDate.now()) }
@@ -227,6 +255,22 @@ fun PlannerMainScreen(
         mutableStateOf(
             PlannerSection.entries.find { it.name == initialSectionName } ?: PlannerSection.TAREFAS
         )
+    }
+
+    var dailySyncVersion by remember { mutableIntStateOf(0) }
+    var pastPendingTasks by remember { mutableStateOf(scanPastPendingTasks(storage)) }
+    var exactAlarmAllowed by remember { mutableStateOf(canScheduleExactAlarmsCompat(context)) }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                exactAlarmAllowed = canScheduleExactAlarmsCompat(context)
+                pastPendingTasks = scanPastPendingTasks(storage)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     val exportBackupLauncher = rememberLauncherForActivityResult(
@@ -316,8 +360,8 @@ fun PlannerMainScreen(
                 storage.loadCheckList(
                     "work_tasks",
                     listOf(
-                        CheckItem(text = "Responder e-mails pendentes", tag = "Prioridade"),
-                        CheckItem(text = "Alinhar cronograma da equipe", tag = "Reunião")
+                        CheckItem(text = "Responder e-mails pendentes", tag = "Prioridade", priority = 2),
+                        CheckItem(text = "Alinhar cronograma da equipe", tag = "Reunião", priority = 1)
                     )
                 )
             )
@@ -438,6 +482,410 @@ fun PlannerMainScreen(
 
     val (autoCycleLength, isCycleCalculatedFromHistory) = remember(periodDays.toList()) {
         calculateAutomaticCycleLength(periodDays.toList())
+    }
+
+    fun moveOverdueTasks(entriesToMove: List<PastPendingTask>, targetDate: LocalDate) {
+        if (entriesToMove.isEmpty()) return
+        val groupedBySource = entriesToMove.groupBy { it.sourceDate }
+        groupedBySource.forEach { (srcDate, list) ->
+            val idsToRemove = list.map { it.item.id }.toSet()
+            val currentSrcList = storage.loadCheckList("daily_tasks_$srcDate", emptyList())
+                .filterNot { it.id in idsToRemove }
+            storage.saveCheckList("daily_tasks_$srcDate", currentSrcList)
+        }
+
+        val targetKey = "daily_tasks_$targetDate"
+        val targetList = storage.loadCheckList(targetKey, emptyList()).toMutableList()
+        entriesToMove.reversed().forEach { pending ->
+            targetList.add(
+                0,
+                pending.item.copy(
+                    id = System.nanoTime(),
+                    reminderTime = ""
+                )
+            )
+        }
+        storage.saveCheckList(targetKey, targetList)
+        pastPendingTasks = scanPastPendingTasks(storage)
+        dailySyncVersion++
+        val label = if (targetDate == LocalDate.now()) "Hoje" else "Amanhã"
+        Toast.makeText(
+            context,
+            "${entriesToMove.size} tarefa(s) movida(s) para $label!",
+            Toast.LENGTH_SHORT
+        ).show()
+    }
+
+    // ==================== MODAL DE TAREFAS ATRASADAS ====================
+    if (showOverdueModal) {
+        val today = LocalDate.now()
+        val tomorrow = today.plusDays(1)
+        val dateFmt = DateTimeFormatter.ofPattern("dd/MM")
+
+        Dialog(onDismissRequest = { showOverdueModal = false }) {
+            Card(
+                shape = RoundedCornerShape(24.dp),
+                colors = CardDefaults.cardColors(containerColor = CardWhite),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 560.dp)
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Rounded.HistoryToggleOff, contentDescription = null, tint = TodayAmber)
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "Tarefas Pendentes (${pastPendingTasks.size})",
+                                fontSize = 17.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = TextDark
+                            )
+                        }
+                        IconButton(onClick = { showOverdueModal = false }, modifier = Modifier.size(28.dp)) {
+                            Icon(Icons.Rounded.Close, contentDescription = "Fechar", tint = TextMuted)
+                        }
+                    }
+
+                    Text(
+                        text = "Reagende tarefas não concluídas de dias anteriores para Hoje ou Amanhã.",
+                        fontSize = 12.sp,
+                        color = TextMuted,
+                        modifier = Modifier.padding(top = 4.dp, bottom = 10.dp)
+                    )
+
+                    if (pastPendingTasks.isNotEmpty()) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Button(
+                                onClick = {
+                                    moveOverdueTasks(pastPendingTasks, today)
+                                    selectedDate = today
+                                    showOverdueModal = false
+                                },
+                                modifier = Modifier.weight(1f),
+                                shape = RoundedCornerShape(12.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = RosePrimary),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp)
+                            ) {
+                                Text("Todas p/ Hoje", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    moveOverdueTasks(pastPendingTasks, tomorrow)
+                                    selectedDate = tomorrow
+                                    showOverdueModal = false
+                                },
+                                modifier = Modifier.weight(1f),
+                                shape = RoundedCornerShape(12.dp),
+                                border = BorderStroke(1.dp, RosePrimary),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp)
+                            ) {
+                                Text("Todas p/ Amanhã", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = RosePrimary)
+                            }
+                        }
+                        Spacer(modifier = Modifier.height(10.dp))
+                    }
+
+                    if (pastPendingTasks.isEmpty()) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 32.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "Nenhuma tarefa atrasada pendente!",
+                                fontSize = 13.sp,
+                                color = TextMuted
+                            )
+                        }
+                    } else {
+                        LazyColumn(
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.weight(1f, fill = false)
+                        ) {
+                            items(pastPendingTasks, key = { "${it.sourceDate}_${it.item.id}" }) { entry ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .background(BgCream)
+                                        .padding(10.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = entry.item.text,
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = TextDark
+                                        )
+                                        Text(
+                                            text = "De ${entry.sourceDate.format(dateFmt)}",
+                                            fontSize = 11.sp,
+                                            color = TodayAmber,
+                                            fontWeight = FontWeight.Medium
+                                        )
+                                    }
+
+                                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .background(RosePrimary)
+                                                .clickable {
+                                                    moveOverdueTasks(listOf(entry), today)
+                                                    if (pastPendingTasks.isEmpty()) showOverdueModal = false
+                                                }
+                                                .padding(horizontal = 8.dp, vertical = 5.dp)
+                                        ) {
+                                            Text("Hoje", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                                        }
+                                        Box(
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .background(RoseLight)
+                                                .clickable {
+                                                    moveOverdueTasks(listOf(entry), tomorrow)
+                                                    if (pastPendingTasks.isEmpty()) showOverdueModal = false
+                                                }
+                                                .padding(horizontal = 8.dp, vertical = 5.dp)
+                                        ) {
+                                            Text("Amanhã", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = RosePrimary)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ==================== MODAL CENTRAL DE RECORRÊNCIAS & ALARMES ====================
+    if (showRecurrenceAndAlarmDialog) {
+        val rulesList = remember {
+            mutableStateListOf<RecurringTaskRule>().apply {
+                addAll(storage.loadRecurringRules())
+            }
+        }
+
+        Dialog(onDismissRequest = { showRecurrenceAndAlarmDialog = false }) {
+            Card(
+                shape = RoundedCornerShape(24.dp),
+                colors = CardDefaults.cardColors(containerColor = CardWhite),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 580.dp)
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Rounded.EventRepeat, contentDescription = null, tint = RosePrimary)
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "Recorrências & Alarmes",
+                                fontSize = 17.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = TextDark
+                            )
+                        }
+                        IconButton(onClick = { showRecurrenceAndAlarmDialog = false }, modifier = Modifier.size(28.dp)) {
+                            Icon(Icons.Rounded.Close, contentDescription = "Fechar", tint = TextMuted)
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    // Bloco de Permissão de Alarme Exato (SCHEDULE_EXACT_ALARM)
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(if (exactAlarmAllowed) SageLight else TodaySoftBg)
+                            .border(
+                                1.dp,
+                                if (exactAlarmAllowed) FertileSage.copy(alpha = 0.35f) else TodayAmber,
+                                RoundedCornerShape(14.dp)
+                            )
+                            .padding(12.dp)
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                imageVector = if (exactAlarmAllowed) Icons.Rounded.AlarmOn else Icons.Rounded.AlarmOff,
+                                contentDescription = null,
+                                tint = if (exactAlarmAllowed) FertileSage else TodayAmber,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = if (exactAlarmAllowed) "Alarmes Exatos Ativados" else "Permissão de Alarme Exato Pendente",
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = TextDark
+                                )
+                                Text(
+                                    text = if (exactAlarmAllowed) {
+                                        "Notificações de remédios e tarefas tocarão no minuto exato."
+                                    } else {
+                                        "Autorize nas configurações para evitar atrasos nos lembretes."
+                                    },
+                                    fontSize = 11.sp,
+                                    color = TextMuted
+                                )
+                            }
+                        }
+
+                        if (!exactAlarmAllowed && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Button(
+                                onClick = {
+                                    try {
+                                        val intent = Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM).apply {
+                                            data = Uri.parse("package:${context.packageName}")
+                                        }
+                                        context.startActivity(intent)
+                                    } catch (_: Exception) {
+                                        Toast.makeText(context, "Abra as configurações do app para permitir alarmes.", Toast.LENGTH_LONG).show()
+                                    }
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(10.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = TodayAmber),
+                                contentPadding = PaddingValues(vertical = 8.dp)
+                            ) {
+                                Text("Autorizar Alarmes Exatos", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Text(
+                        text = "Regras de Tarefas Recorrentes (${rulesList.size})",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = TextDark
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+
+                    if (rulesList.isEmpty()) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 26.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "Nenhuma tarefa recorrente configurada.\nCrie uma escolhendo 'Todo dia', 'Seg a Sex', 'Semanal' ou 'Mensal' ao adicionar uma tarefa.",
+                                fontSize = 12.sp,
+                                color = TextMuted,
+                                textAlign = TextAlign.Center
+                            )
+                        }
+                    } else {
+                        LazyColumn(
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.weight(1f, fill = false)
+                        ) {
+                            items(rulesList, key = { it.id }) { rule ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .background(BgCream)
+                                        .padding(10.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = rule.text,
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = if (rule.isPaused) TextMuted else TextDark
+                                        )
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            modifier = Modifier.padding(top = 3.dp)
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(6.dp))
+                                                    .background(SageLight)
+                                                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                                            ) {
+                                                Text(
+                                                    text = rule.recurrence.label,
+                                                    fontSize = 10.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = FertileSage
+                                                )
+                                            }
+                                            if (rule.isPaused) {
+                                                Text(
+                                                    text = "Pausada",
+                                                    fontSize = 10.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = TodayAmber
+                                                )
+                                            }
+                                        }
+                                    }
+
+                                    IconButton(
+                                        onClick = {
+                                            val idx = rulesList.indexOf(rule)
+                                            if (idx >= 0) {
+                                                rulesList[idx] = rule.copy(isPaused = !rule.isPaused)
+                                                storage.saveRecurringRules(rulesList)
+                                                dailySyncVersion++
+                                            }
+                                        },
+                                        modifier = Modifier.size(32.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = if (rule.isPaused) Icons.Rounded.PlayArrow else Icons.Rounded.Pause,
+                                            contentDescription = if (rule.isPaused) "Retomar" else "Pausar",
+                                            tint = if (rule.isPaused) FertileSage else TodayAmber,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+
+                                    IconButton(
+                                        onClick = {
+                                            rulesList.remove(rule)
+                                            storage.saveRecurringRules(rulesList)
+                                            dailySyncVersion++
+                                        },
+                                        modifier = Modifier.size(32.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.DeleteOutline,
+                                            contentDescription = "Excluir regra",
+                                            tint = PeriodCoral,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // ==================== DIALOG DE BUSCA GLOBAL ====================
@@ -757,6 +1205,8 @@ fun PlannerMainScreen(
                 selectedDate = selectedDate,
                 viewMode = viewMode,
                 onViewModeChange = { viewMode = it },
+                hasAlarmWarning = !exactAlarmAllowed,
+                onOpenRecurrenceAndAlarmClick = { showRecurrenceAndAlarmDialog = true },
                 onOpenSearchClick = { showSearchDialog = true },
                 onOpenBackupClick = { showBackupDialog = true }
             )
@@ -775,6 +1225,16 @@ fun PlannerMainScreen(
                     activeSection = activeSection,
                     onSectionChange = { activeSection = it },
                     storage = storage,
+                    dailySyncVersion = dailySyncVersion,
+                    overdueCount = pastPendingTasks.size,
+                    onOpenOverdueModal = { showOverdueModal = true },
+                    onQuickMoveOverdueToToday = {
+                        moveOverdueTasks(pastPendingTasks, LocalDate.now())
+                        selectedDate = LocalDate.now()
+                    },
+                    onDailyTasksModified = {
+                        pastPendingTasks = scanPastPendingTasks(storage)
+                    },
                     undatedTasks = undatedTasks,
                     onSaveUndatedTasks = { storage.saveCheckList("undated_tasks", undatedTasks) },
                     medicationReminders = medicationReminders,
@@ -851,6 +1311,8 @@ fun PlannerHeader(
     selectedDate: LocalDate,
     viewMode: PlannerViewMode,
     onViewModeChange: (PlannerViewMode) -> Unit,
+    hasAlarmWarning: Boolean = false,
+    onOpenRecurrenceAndAlarmClick: () -> Unit = {},
     onOpenSearchClick: () -> Unit,
     onOpenBackupClick: () -> Unit
 ) {
@@ -870,7 +1332,7 @@ fun PlannerHeader(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Column {
+            Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = "Meu Planner",
                     fontSize = 24.sp,
@@ -889,6 +1351,33 @@ fun PlannerHeader(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                Box {
+                    IconButton(
+                        onClick = onOpenRecurrenceAndAlarmClick,
+                        modifier = Modifier
+                            .size(40.dp)
+                            .clip(CircleShape)
+                            .background(if (hasAlarmWarning) TodaySoftBg else CardWhite)
+                            .border(1.dp, if (hasAlarmWarning) TodayAmber else SandBeige, CircleShape)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.EventRepeat,
+                            contentDescription = "Recorrências e Alarmes",
+                            tint = if (hasAlarmWarning) TodayAmber else RosePrimary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                    if (hasAlarmWarning) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .size(10.dp)
+                                .clip(CircleShape)
+                                .background(PeriodCoral)
+                        )
+                    }
+                }
+
                 IconButton(
                     onClick = onOpenSearchClick,
                     modifier = Modifier
