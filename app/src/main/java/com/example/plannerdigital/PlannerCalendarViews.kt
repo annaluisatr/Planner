@@ -1373,8 +1373,17 @@ fun DaySummaryPopupDialog(
                             color = TextDark
                         )
                     }
-                    IconButton(onClick = onDismiss) {
-                        Icon(Icons.Rounded.Close, contentDescription = "Fechar", tint = TextMuted)
+                                                    IconButton(
+                                    onClick = {
+                                        storage.deleteDailyTaskWithRecurrence(task, date)
+                                        dayTasks.removeAt(idx)
+                                        onDailyDataChanged()
+                                    },
+                                    modifier = Modifier.size(26.dp)
+                                ) {
+                                    Icon(Icons.Rounded.Close, contentDescription = "Remover", tint = TextMuted, modifier = Modifier.size(15.dp))
+                                }
+
                     }
                 }
 
