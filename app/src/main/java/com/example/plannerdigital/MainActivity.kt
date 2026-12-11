@@ -36,11 +36,13 @@ import androidx.fragment.app.FragmentActivity
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
+import java.time.DayOfWeek
 import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.YearMonth
 import java.time.format.DateTimeFormatter
 import java.time.format.TextStyle
+import java.time.temporal.TemporalAdjusters
 import java.util.Locale
 
 class MainActivity : FragmentActivity() {
@@ -455,7 +457,7 @@ fun PlannerMainScreen(
                             ).replaceFirstChar { it.uppercase() }
                             PlannerViewMode.SEMANAL -> {
                                 val fmt = DateTimeFormatter.ofPattern("dd/MM")
-                                val start = selectedDate.with(java.time.temporal.TemporalAdjusters.previousOrSame(java.time.DayOfWeek.MONDAY))
+                                val start = selectedDate.with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY))
                                 val end = start.plusDays(6)
                                 "Semana ${start.format(fmt)} a ${end.format(fmt)}"
                             }
@@ -638,10 +640,10 @@ fun PlannerMainScreen(
 
                 PlannerViewMode.MENSAL -> {
                     MonthlyView(
-                        currentMonth = currentMonth,
-                        onChangeMonth = { currentMonth = it },
+                        yearMonth = currentMonth,
+                        onMonthChange = { currentMonth = it },
                         selectedDate = selectedDate,
-                        onOpenDayInDailyView = { dayDate ->
+                        onDateSelected = { dayDate ->
                             selectedDate = dayDate
                             viewMode = PlannerViewMode.DIARIO
                         },
@@ -649,24 +651,38 @@ fun PlannerMainScreen(
                         habits = habits,
                         moodEntries = moodEntries,
                         periodDays = periodDays,
+                        onSetPeriodDay = { iso, isPeriod ->
+                            if (isPeriod) {
+                                if (!periodDays.contains(iso)) periodDays.add(iso)
+                            } else {
+                                periodDays.remove(iso)
+                            }
+                            storage.savePeriodDays(periodDays.toSet())
+                        },
                         cycleDayLogs = cycleDayLogs,
+                        onSaveCycleDayLog = { iso, log ->
+                            if (log.hasAnyDetail()) cycleDayLogs[iso] = log
+                            else cycleDayLogs.remove(iso)
+                            storage.saveCycleDayLogs(cycleDayLogs)
+                        },
                         autoCycleLength = autoCycleLength,
-                        isCycleLearned = isCycleLearned
+                        isCycleCalculatedFromHistory = isCycleLearned
                     )
                 }
 
                 PlannerViewMode.ANUAL -> {
                     AnnualView(
-                        selectedYear = selectedYear,
-                        onChangeYear = { selectedYear = it },
-                        onOpenMonthInMonthlyView = { ym ->
+                        year = selectedYear,
+                        onYearChange = { selectedYear = it },
+                        selectedDate = selectedDate,
+                        onMonthSelected = { ym ->
                             currentMonth = ym
                             viewMode = PlannerViewMode.MENSAL
                         },
                         storage = storage,
-                        habits = habits,
                         periodDays = periodDays,
-                        autoCycleLength = autoCycleLength
+                        autoCycleLength = autoCycleLength,
+                        isCycleCalculatedFromHistory = isCycleLearned
                     )
                 }
             }
