@@ -444,17 +444,27 @@ fun DailyView(
             onSave = { storage.saveCheckList("home_routines", homeRoutines) }
         )
 
-        PlannerSection.HABITOS -> HabitTrackerCard(
+                PlannerSection.HABITOS -> HabitTrackerCard(
             habits = habits,
             selectedDate = selectedDate,
             periodDays = periodDays,
             cycleDayLogs = cycleDayLogs,
             cycleLength = cycleLength,
             isCycleLearned = isCycleLearned,
-            onSaveHabits = { storage.saveHabits(habits) },
-            onSavePeriod = { storage.savePeriodDays(periodDays.toSet()) },
-            onSaveCycleLogs = { storage.saveCycleDayLogs(cycleDayLogs) }
+            onSaveHabits = {
+                storage.saveHabits(habits)
+                onDailyDataChanged()
+            },
+            onSavePeriod = {
+                storage.savePeriodDays(periodDays.toSet())
+                onDailyDataChanged()
+            },
+            onSaveCycleLogs = {
+                storage.saveCycleDayLogs(cycleDayLogs)
+                onDailyDataChanged()
+            }
         )
+
 
         PlannerSection.SENTIMENTOS -> MoodJournalCard(
             selectedDate = selectedDate,
