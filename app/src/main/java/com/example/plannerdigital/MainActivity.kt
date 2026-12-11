@@ -1,6 +1,7 @@
 package com.example.plannerdigital
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
@@ -33,6 +34,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
@@ -47,22 +50,61 @@ import java.time.temporal.TemporalAdjusters
 import java.util.Locale
 
 class MainActivity : FragmentActivity() {
+    private var shortcutSectionState = mutableStateOf<PlannerSection?>(null)
+    private var shortcutViewState = mutableStateOf<PlannerViewMode?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
         val storage = PlannerStorage(this)
         storage.rescheduleAllActiveReminders()
+        handleShortcutIntent(intent)
 
         setContent {
             PlannerAppTheme {
-                PlannerRootWithBiometricGate(activity = this)
+                PlannerRootWithBiometricGate(
+                    activity = this,
+                    shortcutSection = shortcutSectionState.value,
+                    shortcutView = shortcutViewState.value,
+                    onConsumeShortcut = {
+                        shortcutSectionState.value = null
+                        shortcutViewState.value = null
+                    }
+                )
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleShortcutIntent(intent)
+    }
+
+    private fun handleShortcutIntent(intent: Intent?) {
+        val secExtra = intent?.getStringExtra("open_section")
+        if (!secExtra.isNullOrBlank()) {
+            runCatching { PlannerSection.valueOf(secExtra) }.getOrNull()?.let { sec ->
+                shortcutSectionState.value = sec
+                shortcutViewState.value = PlannerViewMode.DIARIO
+            }
+        }
+        val viewExtra = intent?.getStringExtra("open_view")
+        if (!viewExtra.isNullOrBlank()) {
+            runCatching { PlannerViewMode.valueOf(viewExtra) }.getOrNull()?.let { mode ->
+                shortcutViewState.value = mode
             }
         }
     }
 }
 
 @Composable
-fun PlannerRootWithBiometricGate(activity: FragmentActivity) {
+fun PlannerRootWithBiometricGate(
+    activity: FragmentActivity,
+    shortcutSection: PlannerSection? = null,
+    shortcutView: PlannerViewMode? = null,
+    onConsumeShortcut: () -> Unit = {}
+) {
     val storage = remember { PlannerStorage(activity) }
     var lockEnabled by remember { mutableStateOf(storage.isBiometricLockEnabled()) }
     var isUnlocked by remember { mutableStateOf(!lockEnabled) }
@@ -158,6 +200,9 @@ fun PlannerRootWithBiometricGate(activity: FragmentActivity) {
         }
     } else {
         PlannerMainScreen(
+            shortcutSection = shortcutSection,
+            shortcutView = shortcutView,
+            onConsumeShortcut = onConsumeShortcut,
             biometricLockEnabled = lockEnabled,
             onToggleBiometricLock = { enabled ->
                 if (enabled) {
@@ -195,6 +240,9 @@ fun PlannerRootWithBiometricGate(activity: FragmentActivity) {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun PlannerMainScreen(
+    shortcutSection: PlannerSection? = null,
+    shortcutView: PlannerViewMode? = null,
+    onConsumeShortcut: () -> Unit = {},
     biometricLockEnabled: Boolean = false,
     onToggleBiometricLock: (Boolean) -> Unit = {}
 ) {
@@ -225,6 +273,17 @@ fun PlannerMainScreen(
     var selectedDate by remember { mutableStateOf(LocalDate.now()) }
     var currentMonth by remember { mutableStateOf(YearMonth.now()) }
     var selectedYear by remember { mutableIntStateOf(LocalDate.now().year) }
+
+    LaunchedEffect(shortcutSection, shortcutView) {
+        if (shortcutSection != null || shortcutView != null) {
+            selectedDate = LocalDate.now()
+            currentMonth = YearMonth.now()
+            selectedYear = LocalDate.now().year
+            if (shortcutSection != null) selectedSection = shortcutSection
+            if (shortcutView != null) viewMode = shortcutView
+            onConsumeShortcut()
+        }
+    }
 
     var showSearchDialog by remember { mutableStateOf(false) }
     var showBackupDialog by remember { mutableStateOf(false) }
@@ -559,7 +618,14 @@ fun PlannerMainScreen(
                                     .weight(1f)
                                     .clip(RoundedCornerShape(12.dp))
                                     .background(if (isSelected) CardWhite else Color.Transparent)
-                                    .clickable { viewMode = mode }
+                                    .clickable {
+                                        if (mode == PlannerViewMode.MENSAL) {
+                                            currentMonth = YearMonth.from(selectedDate)
+                                        } else if (mode == PlannerViewMode.ANUAL) {
+                                            selectedYear = selectedDate.year
+                                        }
+                                        viewMode = mode
+                                    }
                                     .padding(vertical = 8.dp),
                                 contentAlignment = Alignment.Center
                             ) {
@@ -598,7 +664,11 @@ fun PlannerMainScreen(
                 PlannerViewMode.DIARIO -> {
                     DailyView(
                         selectedDate = selectedDate,
-                        onSelectDate = { selectedDate = it },
+                        onSelectDate = {
+                            selectedDate = it
+                            currentMonth = YearMonth.from(it)
+                            selectedYear = it.year
+                        },
                         selectedSection = selectedSection,
                         onSelectSection = { selectedSection = it },
                         storage = storage,
@@ -623,9 +693,15 @@ fun PlannerMainScreen(
                 PlannerViewMode.SEMANAL -> {
                     WeeklyView(
                         selectedDate = selectedDate,
-                        onSelectDate = { selectedDate = it },
+                        onSelectDate = {
+                            selectedDate = it
+                            currentMonth = YearMonth.from(it)
+                            selectedYear = it.year
+                        },
                         onOpenDayInDailyView = { targetDay ->
                             selectedDate = targetDay
+                            currentMonth = YearMonth.from(targetDay)
+                            selectedYear = targetDay.year
                             selectedSection = PlannerSection.TAREFAS
                             viewMode = PlannerViewMode.DIARIO
                         },
@@ -641,17 +717,17 @@ fun PlannerMainScreen(
 
                 PlannerViewMode.MENSAL -> {
                     MonthlyView(
-                        selectedDate = currentMonth.atDay(
-                            selectedDate.dayOfMonth.coerceAtMost(currentMonth.lengthOfMonth())
-                        ),
+                        yearMonth = currentMonth,
+                        selectedDate = selectedDate,
                         onDateSelected = { dayDate: LocalDate ->
                             selectedDate = dayDate
                             currentMonth = YearMonth.from(dayDate)
+                            selectedYear = dayDate.year
                             viewMode = PlannerViewMode.DIARIO
                         },
-                        onMonthChange = { newMonthDate: LocalDate ->
-                            currentMonth = YearMonth.from(newMonthDate)
-                            selectedDate = newMonthDate
+                        onMonthChange = { newYearMonth: YearMonth ->
+                            currentMonth = newYearMonth
+                            selectedYear = newYearMonth.year
                         },
                         storage = storage,
                         habits = habits,
@@ -680,14 +756,12 @@ fun PlannerMainScreen(
 
                 PlannerViewMode.ANUAL -> {
                     AnnualView(
-                        selectedDate = selectedDate.withYear(selectedYear),
+                        selectedYear = selectedYear,
                         onYearChange = { newYear: Int ->
                             selectedYear = newYear
-                            selectedDate = selectedDate.withYear(newYear)
                         },
                         onMonthSelected = { monthEnum: Month ->
                             currentMonth = YearMonth.of(selectedYear, monthEnum)
-                            selectedDate = currentMonth.atDay(1)
                             viewMode = PlannerViewMode.MENSAL
                         },
                         storage = storage,
@@ -702,9 +776,11 @@ fun PlannerMainScreen(
         }
     }
 
-    // ==================== DIÁLOGO DE BUSCA GLOBAL ====================
+    // ==================== DIÁLOGO DE BUSCA GLOBAL (ASSÍNCRONA) ====================
     if (showSearchDialog) {
-        val searchResults = remember(
+        var searchResults by remember { mutableStateOf<List<GlobalSearchResult>>(emptyList()) }
+
+        LaunchedEffect(
             searchQuery,
             selectedDate,
             reloadTrigger,
@@ -718,18 +794,29 @@ fun PlannerMainScreen(
             medications.size,
             habits.size
         ) {
-            storage.searchAll(
-                query = searchQuery,
-                selectedDate = selectedDate,
-                undatedTasks = undatedTasks,
-                workTasks = workTasks,
-                homeRoutines = homeRoutines,
-                shoppingList = shoppingList,
-                notesList = notesList,
-                moodEntries = moodEntries,
-                medications = medications,
-                habits = habits
-            )
+            val undatedSnap = undatedTasks.toList()
+            val workSnap = workTasks.toList()
+            val homeSnap = homeRoutines.toList()
+            val shopSnap = shoppingList.toList()
+            val notesSnap = notesList.toList()
+            val moodSnap = moodEntries.toList()
+            val medSnap = medications.toList()
+            val habitSnap = habits.toList()
+
+            searchResults = withContext(Dispatchers.Default) {
+                storage.searchAll(
+                    query = searchQuery,
+                    selectedDate = selectedDate,
+                    undatedTasks = undatedSnap,
+                    workTasks = workSnap,
+                    homeRoutines = homeSnap,
+                    shoppingList = shopSnap,
+                    notesList = notesSnap,
+                    moodEntries = moodSnap,
+                    medications = medSnap,
+                    habits = habitSnap
+                )
+            }
         }
 
         AlertDialog(
@@ -780,7 +867,11 @@ fun PlannerMainScreen(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .clickable {
-                                            if (res.targetDate != null) selectedDate = res.targetDate
+                                            if (res.targetDate != null) {
+                                                selectedDate = res.targetDate
+                                                currentMonth = YearMonth.from(res.targetDate)
+                                                selectedYear = res.targetDate.year
+                                            }
                                             if (res.targetSection != null) selectedSection = res.targetSection
                                             viewMode = PlannerViewMode.DIARIO
                                             showSearchDialog = false
