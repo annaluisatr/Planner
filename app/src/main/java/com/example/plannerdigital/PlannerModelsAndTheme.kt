@@ -185,6 +185,7 @@ data class CheckItem(
     val tag: String = "",
     val reminderTime: String = "",
     val recurrenceCode: String = "",
+    val recurringRuleId: Long? = null,
     val priority: Int = 0, // 0 = Normal, 1 = Média, 2 = Alta
     val subtasks: List<SubTaskItem> = emptyList()
 )
