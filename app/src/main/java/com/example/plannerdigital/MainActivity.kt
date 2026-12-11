@@ -1,9 +1,7 @@
 package com.example.plannerdigital
 
 import android.Manifest
-import android.app.Activity
-import android.app.AlarmManager
-import android.content.Context
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -11,17 +9,15 @@ import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
@@ -32,17 +28,16 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
-import androidx.lifecycle.compose.LocalLifecycleOwner
+import java.io.BufferedReader
+import java.io.InputStreamReader
+import java.io.OutputStreamWriter
 import java.time.LocalDate
+import java.time.LocalDateTime
 import java.time.YearMonth
 import java.time.format.DateTimeFormatter
 import java.time.format.TextStyle
@@ -51,65 +46,45 @@ import java.util.Locale
 class MainActivity : FragmentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val initialSectionName = intent?.getStringExtra("open_section")
-        val initialViewName = intent?.getStringExtra("open_view")
+
+        val storage = PlannerStorage(this)
+        storage.rescheduleAllActiveReminders()
 
         setContent {
             PlannerAppTheme {
-                PlannerSecurityGate {
-                    PlannerMainScreen(
-                        initialSectionName = initialSectionName,
-                        initialViewName = initialViewName
-                    )
-                }
+                PlannerRootWithBiometricGate(activity = this)
             }
         }
     }
 }
 
 @Composable
-fun PlannerSecurityGate(content: @Composable () -> Unit) {
-    val context = LocalContext.current
-    val activity = context as? FragmentActivity
-    val storage = remember { PlannerStorage(context) }
+fun PlannerRootWithBiometricGate(activity: FragmentActivity) {
+    val storage = remember { PlannerStorage(activity) }
+    var lockEnabled by remember { mutableStateOf(storage.isBiometricLockEnabled()) }
+    var isUnlocked by remember { mutableStateOf(!lockEnabled) }
+    var authErrorMsg by remember { mutableStateOf<String?>(null) }
 
-    var isLockEnabled by remember { mutableStateOf(storage.isBiometricLockEnabled()) }
-    var isUnlocked by remember { mutableStateOf(!storage.isBiometricLockEnabled()) }
-    var authErrorMessage by remember { mutableStateOf<String?>(null) }
-
-    val lifecycleOwner = LocalLifecycleOwner.current
-    DisposableEffect(lifecycleOwner, isLockEnabled) {
-        val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_STOP && isLockEnabled) {
-                isUnlocked = false
-            }
-        }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
-    }
-
-    LaunchedEffect(isLockEnabled, isUnlocked) {
-        if (isLockEnabled && !isUnlocked && activity != null) {
-            if (BiometricLockHelper.canAuthenticate(context)) {
+    LaunchedEffect(lockEnabled) {
+        if (lockEnabled && !isUnlocked) {
+            if (BiometricLockHelper.canAuthenticate(activity)) {
                 BiometricLockHelper.authenticate(
                     activity = activity,
                     onSuccess = {
-                        authErrorMessage = null
+                        authErrorMsg = null
                         isUnlocked = true
                     },
                     onError = { err ->
-                        authErrorMessage = err
+                        authErrorMsg = err
                     }
                 )
             } else {
-                storage.setBiometricLockEnabled(false)
-                isLockEnabled = false
                 isUnlocked = true
             }
         }
     }
 
-    if (isLockEnabled && !isUnlocked) {
+    if (lockEnabled && !isUnlocked) {
         Surface(
             modifier = Modifier.fillMaxSize(),
             color = BgCream
@@ -125,149 +100,135 @@ fun PlannerSecurityGate(content: @Composable () -> Unit) {
                     modifier = Modifier
                         .size(84.dp)
                         .clip(CircleShape)
-                        .background(RoseLight)
-                        .border(2.dp, RosePrimary, CircleShape),
+                        .background(RoseLight),
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
-                        imageVector = Icons.Rounded.Fingerprint,
-                        contentDescription = "Bloqueio Biométrico",
+                        imageVector = Icons.Rounded.Lock,
+                        contentDescription = null,
                         tint = RosePrimary,
-                        modifier = Modifier.size(46.dp)
+                        modifier = Modifier.size(40.dp)
                     )
                 }
-
                 Spacer(modifier = Modifier.height(20.dp))
-
                 Text(
                     text = "Meu Planner Protegido",
                     fontSize = 22.sp,
                     fontWeight = FontWeight.Bold,
                     color = TextDark
                 )
-
                 Spacer(modifier = Modifier.height(8.dp))
-
                 Text(
-                    text = "Suas anotações, diário e ciclo menstrual estão protegidos por biometria.",
-                    fontSize = 14.sp,
-                    color = TextMuted,
-                    textAlign = TextAlign.Center
+                    text = "Use sua impressão digital, rosto ou senha do aparelho para acessar seu diário e ciclo.",
+                    fontSize = 13.sp,
+                    color = TextMuted
                 )
-
-                if (authErrorMessage != null) {
+                if (authErrorMsg != null) {
                     Spacer(modifier = Modifier.height(12.dp))
                     Text(
-                        text = authErrorMessage!!,
+                        text = authErrorMsg ?: "",
                         fontSize = 12.sp,
-                        color = PeriodCoral,
-                        textAlign = TextAlign.Center
+                        color = PeriodCoral
                     )
                 }
-
-                Spacer(modifier = Modifier.height(28.dp))
-
+                Spacer(modifier = Modifier.height(24.dp))
                 Button(
                     onClick = {
-                        if (activity != null) {
-                            BiometricLockHelper.authenticate(
-                                activity = activity,
-                                onSuccess = {
-                                    authErrorMessage = null
-                                    isUnlocked = true
-                                },
-                                onError = { err ->
-                                    authErrorMessage = err
-                                }
-                            )
-                        }
+                        BiometricLockHelper.authenticate(
+                            activity = activity,
+                            onSuccess = {
+                                authErrorMsg = null
+                                isUnlocked = true
+                            },
+                            onError = { err -> authErrorMsg = err }
+                        )
                     },
-                    shape = RoundedCornerShape(16.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = RosePrimary),
-                    contentPadding = PaddingValues(horizontal = 24.dp, vertical = 14.dp)
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    Icon(Icons.Rounded.LockOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Icon(Icons.Rounded.Fingerprint, contentDescription = null)
                     Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = "Desbloquear agora",
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.Bold
-                    )
+                    Text("Desbloquear Agora", fontWeight = FontWeight.SemiBold)
                 }
             }
         }
     } else {
-        content()
+        PlannerMainScreen(
+            biometricLockEnabled = lockEnabled,
+            onToggleBiometricLock = { enabled ->
+                if (enabled) {
+                    if (BiometricLockHelper.canAuthenticate(activity)) {
+                        BiometricLockHelper.authenticate(
+                            activity = activity,
+                            title = "Ativar Bloqueio por Biometria",
+                            subtitle = "Confirme sua identidade para ativar a proteção",
+                            onSuccess = {
+                                storage.setBiometricLockEnabled(true)
+                                lockEnabled = true
+                                Toast.makeText(activity, "Bloqueio por biometria ativado!", Toast.LENGTH_SHORT).show()
+                            },
+                            onError = { err ->
+                                Toast.makeText(activity, err, Toast.LENGTH_SHORT).show()
+                            }
+                        )
+                    } else {
+                        Toast.makeText(
+                            activity,
+                            "Configure uma senha ou biometria nas configurações do Android primeiro.",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                } else {
+                    storage.setBiometricLockEnabled(false)
+                    lockEnabled = false
+                    Toast.makeText(activity, "Bloqueio desativado.", Toast.LENGTH_SHORT).show()
+                }
+            }
+        )
     }
 }
 
-private fun scanPastPendingTasks(storage: PlannerStorage, lookbackDays: Int = 30): List<PastPendingTask> {
-    val today = LocalDate.now()
-    val result = mutableListOf<PastPendingTask>()
-    for (offset in 1..lookbackDays) {
-        val date = today.minusDays(offset.toLong())
-        val tasks = storage.loadCheckList("daily_tasks_$date", emptyList())
-        tasks.filter { !it.isDone }.forEach { pending ->
-            result.add(PastPendingTask(sourceDate = date, item = pending))
-        }
-    }
-    return result
-}
-
-private fun canScheduleExactAlarmsCompat(context: Context): Boolean {
-    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-        val am = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager
-        am?.canScheduleExactAlarms() ?: true
-    } else {
-        true
-    }
-}
-
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun PlannerMainScreen(
-    initialSectionName: String? = null,
-    initialViewName: String? = null
+    biometricLockEnabled: Boolean = false,
+    onToggleBiometricLock: (Boolean) -> Unit = {}
 ) {
     val context = LocalContext.current
-    val activity = context as? FragmentActivity
     val storage = remember { PlannerStorage(context) }
 
-    var showBackupDialog by remember { mutableStateOf(false) }
-    var showSearchDialog by remember { mutableStateOf(false) }
-    var showOverdueModal by remember { mutableStateOf(false) }
-    var isBiometricEnabled by remember { mutableStateOf(storage.isBiometricLockEnabled()) }
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { _ -> }
 
-    var selectedDate by remember { mutableStateOf(LocalDate.now()) }
-    var viewMode by remember {
-        mutableStateOf(
-            when (initialViewName) {
-                "MENSAL" -> PlannerViewMode.MENSAL
-                "ANUAL" -> PlannerViewMode.ANUAL
-                else -> PlannerViewMode.DIARIO
-            }
-        )
-    }
-    var activeSection by remember {
-        mutableStateOf(
-            PlannerSection.entries.find { it.name == initialSectionName } ?: PlannerSection.TAREFAS
-        )
-    }
-
-    var dailySyncVersion by remember { mutableIntStateOf(0) }
-    var pastPendingTasks by remember { mutableStateOf(scanPastPendingTasks(storage)) }
-    var exactAlarmAllowed by remember { mutableStateOf(canScheduleExactAlarmsCompat(context)) }
-
-    val lifecycleOwner = LocalLifecycleOwner.current
-    DisposableEffect(lifecycleOwner) {
-        val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
-                exactAlarmAllowed = canScheduleExactAlarmsCompat(context)
-                pastPendingTasks = scanPastPendingTasks(storage)
+    LaunchedEffect(Unit) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
             }
         }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
+
+    var reloadTrigger by remember { mutableIntStateOf(0) }
+    var dailySyncVersion by remember { mutableIntStateOf(0) }
+
+    var viewMode by remember { mutableStateOf(PlannerViewMode.DIARIO) }
+    var selectedSection by remember { mutableStateOf(PlannerSection.TAREFAS) }
+    var selectedDate by remember { mutableStateOf(LocalDate.now()) }
+    var currentMonth by remember { mutableStateOf(YearMonth.now()) }
+    var selectedYear by remember { mutableIntStateOf(LocalDate.now().year) }
+
+    var showSearchDialog by remember { mutableStateOf(false) }
+    var showBackupDialog by remember { mutableStateOf(false) }
+    var searchQuery by remember { mutableStateOf("") }
+
+    val localePt = Locale("pt", "BR")
+    val today = LocalDate.now()
 
     val exportBackupLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/json")
@@ -276,11 +237,13 @@ fun PlannerMainScreen(
             try {
                 val jsonContent = storage.exportAllToJson()
                 context.contentResolver.openOutputStream(uri)?.use { out ->
-                    out.write(jsonContent.toByteArray(Charsets.UTF_8))
+                    OutputStreamWriter(out, Charsets.UTF_8).use { writer ->
+                        writer.write(jsonContent)
+                    }
                 }
-                Toast.makeText(context, "Backup salvo com sucesso (incluindo fotos e ciclo)!", Toast.LENGTH_LONG).show()
+                Toast.makeText(context, "Backup (com fotos) salvo com sucesso!", Toast.LENGTH_LONG).show()
             } catch (_: Exception) {
-                Toast.makeText(context, "Erro ao salvar o arquivo de backup.", Toast.LENGTH_LONG).show()
+                Toast.makeText(context, "Erro ao salvar arquivo de backup.", Toast.LENGTH_LONG).show()
             }
         }
     }
@@ -290,15 +253,24 @@ fun PlannerMainScreen(
     ) { uri: Uri? ->
         if (uri != null) {
             try {
-                val rawText = context.contentResolver.openInputStream(uri)?.use { input ->
-                    input.bufferedReader(Charsets.UTF_8).readText()
-                }.orEmpty()
-
-                if (storage.importAllFromJson(rawText)) {
-                    Toast.makeText(context, "Dados restaurados com sucesso!", Toast.LENGTH_LONG).show()
-                    (context as? Activity)?.recreate()
+                val sb = StringBuilder()
+                context.contentResolver.openInputStream(uri)?.use { input ->
+                    BufferedReader(InputStreamReader(input, Charsets.UTF_8)).use { reader ->
+                        var line = reader.readLine()
+                        while (line != null) {
+                            sb.append(line).append('\n')
+                            line = reader.readLine()
+                        }
+                    }
+                }
+                val ok = storage.importAllFromJson(sb.toString())
+                if (ok) {
+                    reloadTrigger++
+                    dailySyncVersion++
+                    Toast.makeText(context, "Dados e fotos restaurados com sucesso!", Toast.LENGTH_LONG).show()
+                    showBackupDialog = false
                 } else {
-                    Toast.makeText(context, "Arquivo de backup inválido.", Toast.LENGTH_LONG).show()
+                    Toast.makeText(context, "Arquivo inválido ou incompatível.", Toast.LENGTH_LONG).show()
                 }
             } catch (_: Exception) {
                 Toast.makeText(context, "Não foi possível ler o arquivo selecionado.", Toast.LENGTH_LONG).show()
@@ -306,40 +278,112 @@ fun PlannerMainScreen(
         }
     }
 
-    val notificationPermissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestPermission(),
-        onResult = {}
-    )
-    LaunchedEffect(Unit) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-        ) {
-            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-        }
+    val recurringRules = remember(reloadTrigger, dailySyncVersion) {
+        mutableStateListOf<RecurringTaskRule>().apply { addAll(storage.loadRecurringRules()) }
     }
 
-    val undatedTasks = remember {
+    val undatedTasks = remember(reloadTrigger) {
         mutableStateListOf<CheckItem>().apply {
             addAll(
                 storage.loadCheckList(
                     "undated_tasks",
                     listOf(
-                        CheckItem(text = "Organizar documentos e arquivos"),
-                        CheckItem(text = "Agendar consulta de rotina")
+                        CheckItem(text = "Organizar pasta de documentos"),
+                        CheckItem(text = "Pesquisar ideias de presente")
                     )
                 )
             )
         }
     }
 
-    val medicationReminders = remember {
+    val workTasks = remember(reloadTrigger) {
+        mutableStateListOf<CheckItem>().apply {
+            addAll(
+                storage.loadCheckList(
+                    "work_tasks",
+                    listOf(
+                        CheckItem(text = "Revisar cronograma da semana", isDone = true, tag = "Planejamento"),
+                        CheckItem(text = "Responder e-mails pendentes", tag = "Comunicação")
+                    )
+                )
+            )
+        }
+    }
+
+    val homeRoutines = remember(reloadTrigger) {
+        mutableStateListOf<CheckItem>().apply {
+            addAll(
+                storage.loadCheckList(
+                    "home_routines",
+                    listOf(
+                        CheckItem(text = "Trocar roupa de cama", tag = "Quarto"),
+                        CheckItem(text = "Organizar bancada da cozinha", isDone = true, tag = "Cozinha"),
+                        CheckItem(text = "Regar as plantas", tag = "Sala")
+                    )
+                )
+            )
+        }
+    }
+
+    val shoppingList = remember(reloadTrigger) {
+        mutableStateListOf<CheckItem>().apply {
+            addAll(
+                storage.loadCheckList(
+                    "shopping_list",
+                    listOf(
+                        CheckItem(text = "Frutas frescas e folhas", tag = "Hortifrúti"),
+                        CheckItem(text = "Café em grãos", isDone = true, tag = "Mercearia"),
+                        CheckItem(text = "Sabonete líquido", tag = "Higiene")
+                    )
+                )
+            )
+        }
+    }
+
+    val notesList = remember(reloadTrigger) {
+        mutableStateListOf<NoteItem>().apply {
+            addAll(
+                storage.loadNotes(
+                    listOf(
+                        NoteItem(
+                            title = "Ideias de Autocuidado",
+                            content = "Separar 20 minutos à noite para leitura sem celular e chá de camomila.",
+                            date = "Hoje",
+                            category = "Pessoal"
+                        )
+                    )
+                )
+            )
+        }
+    }
+
+    val moodEntries = remember(reloadTrigger) {
+        mutableStateListOf<MoodEntry>().apply {
+            addAll(
+                storage.loadMoods(
+                    listOf(
+                        MoodEntry(
+                            isoDate = today.toString(),
+                            displayDate = "Hoje",
+                            moodEmoji = "🌸",
+                            moodLabel = "Grata",
+                            title = "Um começo leve",
+                            note = "Manhã tranquila e produtiva organizando as metas da semana."
+                        )
+                    )
+                )
+            )
+        }
+    }
+
+    val medications = remember(reloadTrigger) {
         mutableStateListOf<MedicationReminderItem>().apply {
             addAll(
                 storage.loadMedications(
                     listOf(
                         MedicationReminderItem(
-                            name = "Vitamina D / Suplemento",
-                            dosageOrNote = "1 cápsula após o café",
+                            name = "Vitamina D",
+                            dosageOrNote = "1 cápsula após o café da manhã",
                             hour = 8,
                             minute = 30,
                             isActive = false
@@ -350,313 +394,188 @@ fun PlannerMainScreen(
         }
     }
 
-    val workTasks = remember {
-        mutableStateListOf<CheckItem>().apply {
-            addAll(
-                storage.loadCheckList(
-                    "work_tasks",
-                    listOf(
-                        CheckItem(text = "Responder e-mails pendentes", tag = "Prioridade", priority = 2),
-                        CheckItem(text = "Alinhar cronograma da equipe", tag = "Reunião", priority = 1)
-                    )
-                )
-            )
-        }
-    }
-
-    val homeRoutines = remember {
-        mutableStateListOf<CheckItem>().apply {
-            addAll(
-                storage.loadCheckList(
-                    "home_routines",
-                    listOf(
-                        CheckItem(text = "Arejar quartos e arrumar camas", tag = "Manhã"),
-                        CheckItem(text = "Higienizar bancada da cozinha", tag = "Diário")
-                    )
-                )
-            )
-        }
-    }
-
-    val shoppingCategories = remember {
-        mutableStateListOf<String>().apply {
-            addAll(
-                storage.loadStringList(
-                    "shopping_categories",
-                    listOf("Hortifruti", "Limpeza", "Mercearia", "Padaria", "Farmácia")
-                )
-            )
-        }
-    }
-
-    val shoppingList = remember {
-        mutableStateListOf<CheckItem>().apply {
-            addAll(
-                storage.loadCheckList(
-                    "shopping_list",
-                    listOf(
-                        CheckItem(text = "Frutas frescas e folhas", tag = "Hortifruti"),
-                        CheckItem(text = "Sabão líquido neutro", tag = "Limpeza")
-                    )
-                )
-            )
-        }
-    }
-
-    val habits = remember {
+    val habits = remember(reloadTrigger) {
         mutableStateListOf<HabitItem>().apply {
             addAll(
                 storage.loadHabits(
                     listOf(
-                        HabitItem(name = "Hidratação (2L)"),
-                        HabitItem(name = "Leitura (15 min)"),
-                        HabitItem(name = "Movimentar o corpo")
+                        HabitItem(
+                            name = "Beber 2L de água",
+                            completedDates = mutableStateListOf(today.toString(), today.minusDays(1).toString())
+                        ),
+                        HabitItem(
+                            name = "15 min de leitura",
+                            completedDates = mutableStateListOf(today.toString())
+                        ),
+                        HabitItem(name = "Skincare noturno"),
+                        HabitItem(name = "Alongamento / Treino")
                     )
                 )
             )
         }
     }
 
-    val moodEntries = remember {
-        mutableStateListOf<MoodEntry>().apply {
-            addAll(
-                storage.loadMoods(
-                    listOf(
-                        MoodEntry(
-                            isoDate = LocalDate.now().toString(),
-                            displayDate = LocalDate.now().format(DateTimeFormatter.ofPattern("dd/MM")),
-                            moodEmoji = "🌸",
-                            moodLabel = "Grata e tranquila",
-                            title = "Um dia leve",
-                            note = "Manhã produtiva e organizada."
-                        )
-                    )
-                )
-            )
-        }
+    val periodDays = remember(reloadTrigger) {
+        mutableStateListOf<String>().apply { addAll(storage.loadPeriodDays()) }
     }
 
-    val noteCategories = remember {
-        mutableStateListOf<String>().apply {
-            addAll(
-                storage.loadStringList(
-                    "note_categories",
-                    listOf("Geral", "Ideias", "Casa", "Receitas", "Lembretes")
-                )
-            )
-        }
+    val cycleDayLogs = remember(reloadTrigger) {
+        mutableStateMapOf<String, CycleDayLog>().apply { putAll(storage.loadCycleDayLogs()) }
     }
 
-    val notesList = remember {
-        mutableStateListOf<NoteItem>().apply {
-            addAll(
-                storage.loadNotes(
-                    listOf(
-                        NoteItem(
-                            title = "Ideias para o fim de semana",
-                            content = "Passeio ao ar livre pela manhã e jantar especial em casa.",
-                            date = "Hoje",
-                            category = "Ideias"
-                        )
-                    )
-                )
-            )
-        }
+    val (autoCycleLength, isCycleLearned) = remember(periodDays.toList()) {
+        calculateAutomaticCycleLength(periodDays.toList(), fallbackLength = 28)
     }
 
-    val periodDays = remember {
-        mutableStateListOf<String>().apply {
-            addAll(storage.loadPeriodDays())
-        }
-    }
-
-    val cycleDayLogs = remember {
-        mutableStateMapOf<String, CycleDayLog>().apply {
-            putAll(storage.loadCycleDayLogs())
-        }
-    }
-
-    val (autoCycleLength, isCycleCalculatedFromHistory) = remember(periodDays.toList()) {
-        calculateAutomaticCycleLength(periodDays.toList())
-    }
-
-    fun moveOverdueTasks(entriesToMove: List<PastPendingTask>, targetDate: LocalDate) {
-        if (entriesToMove.isEmpty()) return
-        val groupedBySource = entriesToMove.groupBy { it.sourceDate }
-        groupedBySource.forEach { (srcDate, list) ->
-            val idsToRemove = list.map { it.item.id }.toSet()
-            val currentSrcList = storage.loadCheckList("daily_tasks_$srcDate", emptyList())
-                .filterNot { it.id in idsToRemove }
-            storage.saveCheckList("daily_tasks_$srcDate", currentSrcList)
-        }
-
-        val targetKey = "daily_tasks_$targetDate"
-        val targetList = storage.loadCheckList(targetKey, emptyList()).toMutableList()
-        entriesToMove.reversed().forEach { pending ->
-            targetList.add(
-                0,
-                pending.item.copy(
-                    id = System.nanoTime(),
-                    reminderTime = ""
-                )
-            )
-        }
-        storage.saveCheckList(targetKey, targetList)
-        pastPendingTasks = scanPastPendingTasks(storage)
-        dailySyncVersion++
-        val label = if (targetDate == LocalDate.now()) "Hoje" else "Amanhã"
-        Toast.makeText(
-            context,
-            "${entriesToMove.size} tarefa(s) movida(s) para $label!",
-            Toast.LENGTH_SHORT
-        ).show()
-    }
-
-    // ==================== MODAL DE TAREFAS ATRASADAS ====================
-    if (showOverdueModal) {
-        val today = LocalDate.now()
-        val tomorrow = today.plusDays(1)
-        val dateFmt = DateTimeFormatter.ofPattern("dd/MM")
-
-        Dialog(onDismissRequest = { showOverdueModal = false }) {
-            Card(
-                shape = RoundedCornerShape(24.dp),
-                colors = CardDefaults.cardColors(containerColor = CardWhite),
+    Scaffold(
+        containerColor = BgCream,
+        topBar = {
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(max = 560.dp)
+                    .background(BgCream)
+                    .statusBarsPadding()
+                    .padding(horizontal = 20.dp, vertical = 10.dp)
             ) {
-                Column(modifier = Modifier.padding(16.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(Icons.Rounded.HistoryToggleOff, contentDescription = null, tint = TodayAmber)
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = "Tarefas Pendentes (${pastPendingTasks.size})",
-                                fontSize = 17.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = TextDark
-                            )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Meu Planner",
+                            fontSize = 24.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = TextDark
+                        )
+                        val subtitleText = when (viewMode) {
+                            PlannerViewMode.DIARIO -> selectedDate.format(
+                                DateTimeFormatter.ofPattern("EEEE, d 'de' MMMM", localePt)
+                            ).replaceFirstChar { it.uppercase() }
+                            PlannerViewMode.SEMANAL -> {
+                                val fmt = DateTimeFormatter.ofPattern("dd/MM")
+                                val start = selectedDate.with(java.time.temporal.TemporalAdjusters.previousOrSame(java.time.DayOfWeek.MONDAY))
+                                val end = start.plusDays(6)
+                                "Semana ${start.format(fmt)} a ${end.format(fmt)}"
+                            }
+                            PlannerViewMode.MENSAL -> currentMonth.month.getDisplayName(TextStyle.FULL, localePt)
+                                .replaceFirstChar { it.uppercase() } + " de ${currentMonth.year}"
+                            PlannerViewMode.ANUAL -> "Planejamento Anual • $selectedYear"
                         }
-                        IconButton(onClick = { showOverdueModal = false }, modifier = Modifier.size(28.dp)) {
-                            Icon(Icons.Rounded.Close, contentDescription = "Fechar", tint = TextMuted)
-                        }
+                        Text(text = subtitleText, fontSize = 13.sp, color = TextMuted)
                     }
 
-                    Text(
-                        text = "Reagende tarefas não concluídas de dias anteriores para Hoje ou Amanhã.",
-                        fontSize = 12.sp,
-                        color = TextMuted,
-                        modifier = Modifier.padding(top = 4.dp, bottom = 10.dp)
-                    )
-
-                    if (pastPendingTasks.isNotEmpty()) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Button(
-                                onClick = {
-                                    moveOverdueTasks(pastPendingTasks, today)
-                                    selectedDate = today
-                                    showOverdueModal = false
-                                },
-                                modifier = Modifier.weight(1f),
-                                shape = RoundedCornerShape(12.dp),
-                                colors = ButtonDefaults.buttonColors(containerColor = RosePrimary),
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp)
-                            ) {
-                                Text("Todas p/ Hoje", fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                            }
-                            OutlinedButton(
-                                onClick = {
-                                    moveOverdueTasks(pastPendingTasks, tomorrow)
-                                    selectedDate = tomorrow
-                                    showOverdueModal = false
-                                },
-                                modifier = Modifier.weight(1f),
-                                shape = RoundedCornerShape(12.dp),
-                                border = BorderStroke(1.dp, RosePrimary),
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp)
-                            ) {
-                                Text("Todas p/ Amanhã", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = RosePrimary)
-                            }
-                        }
-                        Spacer(modifier = Modifier.height(10.dp))
-                    }
-
-                    if (pastPendingTasks.isEmpty()) {
-                        Box(
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Surface(
+                            shape = CircleShape,
+                            color = CardWhite,
+                            shadowElevation = 2.dp,
                             modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(vertical = 32.dp),
-                            contentAlignment = Alignment.Center
+                                .size(38.dp)
+                                .clip(CircleShape)
+                                .clickable { showSearchDialog = true }
                         ) {
-                            Text(
-                                text = "Nenhuma tarefa atrasada pendente!",
-                                fontSize = 13.sp,
-                                color = TextMuted
-                            )
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Search,
+                                    contentDescription = "Buscar no planner",
+                                    tint = RosePrimary,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
                         }
-                    } else {
-                        LazyColumn(
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                            modifier = Modifier.weight(1f, fill = false)
-                        ) {
-                            items(pastPendingTasks, key = { "${it.sourceDate}_${it.item.id}" }) { entry ->
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clip(RoundedCornerShape(14.dp))
-                                        .background(BgCream)
-                                        .padding(10.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = entry.item.text,
-                                            fontSize = 13.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                            color = TextDark
-                                        )
-                                        Text(
-                                            text = "De ${entry.sourceDate.format(dateFmt)}",
-                                            fontSize = 11.sp,
-                                            color = TodayAmber,
-                                            fontWeight = FontWeight.Medium
-                                        )
-                                    }
 
-                                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                        Box(
-                                            modifier = Modifier
-                                                .clip(RoundedCornerShape(8.dp))
-                                                .background(RosePrimary)
-                                                .clickable {
-                                                    moveOverdueTasks(listOf(entry), today)
-                                                    if (pastPendingTasks.isEmpty()) showOverdueModal = false
-                                                }
-                                                .padding(horizontal = 8.dp, vertical = 5.dp)
-                                        ) {
-                                            Text("Hoje", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Color.White)
-                                        }
-                                        Box(
-                                            modifier = Modifier
-                                                .clip(RoundedCornerShape(8.dp))
-                                                .background(RoseLight)
-                                                .clickable {
-                                                    moveOverdueTasks(listOf(entry), tomorrow)
-                                                    if (pastPendingTasks.isEmpty()) showOverdueModal = false
-                                                }
-                                                .padding(horizontal = 8.dp, vertical = 5.dp)
-                                        ) {
-                                            Text("Amanhã", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = RosePrimary)
-                                        }
-                                    }
+                        Surface(
+                            shape = CircleShape,
+                            color = CardWhite,
+                            shadowElevation = 2.dp,
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(CircleShape)
+                                .clickable { showBackupDialog = true }
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = if (biometricLockEnabled) Icons.Rounded.VerifiedUser else Icons.Rounded.CloudSync,
+                                    contentDescription = "Backup e Segurança",
+                                    tint = RosePrimary,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                        }
+
+                        Surface(
+                            shape = RoundedCornerShape(18.dp),
+                            color = RoseLight,
+                            modifier = Modifier.clickable {
+                                selectedDate = LocalDate.now()
+                                currentMonth = YearMonth.now()
+                                selectedYear = LocalDate.now().year
+                            }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Today,
+                                    contentDescription = null,
+                                    tint = RosePrimary,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(5.dp))
+                                Text(
+                                    text = "Hoje",
+                                    color = RosePrimary,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 13.sp
+                                )
+                            }
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = SandBeige,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        PlannerViewMode.entries.forEach { mode ->
+                            val isSelected = viewMode == mode
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(if (isSelected) CardWhite else Color.Transparent)
+                                    .clickable { viewMode = mode }
+                                    .padding(vertical = 8.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(
+                                        imageVector = mode.icon,
+                                        contentDescription = null,
+                                        tint = if (isSelected) RosePrimary else TextMuted,
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(
+                                        text = mode.label,
+                                        fontSize = 12.sp,
+                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                        color = if (isSelected) TextDark else TextMuted,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
                                 }
                             }
                         }
@@ -664,12 +583,114 @@ fun PlannerMainScreen(
                 }
             }
         }
+    ) { innerPadding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp, vertical = 8.dp)
+        ) {
+            when (viewMode) {
+                PlannerViewMode.DIARIO -> {
+                    DailyView(
+                        selectedDate = selectedDate,
+                        onSelectDate = { selectedDate = it },
+                        selectedSection = selectedSection,
+                        onSelectSection = { selectedSection = it },
+                        storage = storage,
+                        syncVersion = dailySyncVersion,
+                        onDailyDataChanged = { dailySyncVersion++ },
+                        recurringRules = recurringRules,
+                        undatedTasks = undatedTasks,
+                        workTasks = workTasks,
+                        homeRoutines = homeRoutines,
+                        shoppingList = shoppingList,
+                        notesList = notesList,
+                        moodEntries = moodEntries,
+                        medications = medications,
+                        habits = habits,
+                        periodDays = periodDays,
+                        cycleDayLogs = cycleDayLogs,
+                        cycleLength = autoCycleLength,
+                        isCycleLearned = isCycleLearned
+                    )
+                }
+
+                PlannerViewMode.SEMANAL -> {
+                    WeeklyView(
+                        selectedDate = selectedDate,
+                        onSelectDate = { selectedDate = it },
+                        onOpenDayInDailyView = { targetDay ->
+                            selectedDate = targetDay
+                            selectedSection = PlannerSection.TAREFAS
+                            viewMode = PlannerViewMode.DIARIO
+                        },
+                        storage = storage,
+                        syncVersion = dailySyncVersion,
+                        onDataChanged = { dailySyncVersion++ },
+                        habits = habits,
+                        medications = medications,
+                        periodDays = periodDays,
+                        cycleLength = autoCycleLength
+                    )
+                }
+
+                PlannerViewMode.MENSAL -> {
+                    MonthlyView(
+                        currentMonth = currentMonth,
+                        onChangeMonth = { currentMonth = it },
+                        selectedDate = selectedDate,
+                        onOpenDayInDailyView = { dayDate ->
+                            selectedDate = dayDate
+                            viewMode = PlannerViewMode.DIARIO
+                        },
+                        storage = storage,
+                        habits = habits,
+                        moodEntries = moodEntries,
+                        periodDays = periodDays,
+                        cycleDayLogs = cycleDayLogs,
+                        autoCycleLength = autoCycleLength,
+                        isCycleLearned = isCycleLearned
+                    )
+                }
+
+                PlannerViewMode.ANUAL -> {
+                    AnnualView(
+                        selectedYear = selectedYear,
+                        onChangeYear = { selectedYear = it },
+                        onOpenMonthInMonthlyView = { ym ->
+                            currentMonth = ym
+                            viewMode = PlannerViewMode.MENSAL
+                        },
+                        storage = storage,
+                        habits = habits,
+                        periodDays = periodDays,
+                        autoCycleLength = autoCycleLength
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(32.dp))
+        }
     }
 
-    // ==================== DIALOG DE BUSCA GLOBAL ====================
+    // ==================== DIÁLOGO DE BUSCA GLOBAL ====================
     if (showSearchDialog) {
-        var searchQuery by remember { mutableStateOf("") }
-        val results = remember(searchQuery, selectedDate) {
+        val searchResults = remember(
+            searchQuery,
+            selectedDate,
+            reloadTrigger,
+            dailySyncVersion,
+            undatedTasks.size,
+            workTasks.size,
+            homeRoutines.size,
+            shoppingList.size,
+            notesList.size,
+            moodEntries.size,
+            medications.size,
+            habits.size
+        ) {
             storage.searchAll(
                 query = searchQuery,
                 selectedDate = selectedDate,
@@ -679,292 +700,219 @@ fun PlannerMainScreen(
                 shoppingList = shoppingList,
                 notesList = notesList,
                 moodEntries = moodEntries,
-                medications = medicationReminders,
+                medications = medications,
                 habits = habits
             )
         }
 
-        Dialog(onDismissRequest = { showSearchDialog = false }) {
-            Card(
-                shape = RoundedCornerShape(24.dp),
-                colors = CardDefaults.cardColors(containerColor = CardWhite),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 340.dp, max = 560.dp)
-            ) {
-                Column(modifier = Modifier.padding(16.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = "Buscar no Meu Planner",
-                            fontSize = 17.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = TextDark
-                        )
-                        IconButton(onClick = { showSearchDialog = false }, modifier = Modifier.size(28.dp)) {
-                            Icon(Icons.Rounded.Close, contentDescription = "Fechar", tint = TextMuted)
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.height(8.dp))
-
+        AlertDialog(
+            onDismissRequest = { showSearchDialog = false },
+            containerColor = CardWhite,
+            title = {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Rounded.Search, contentDescription = null, tint = RosePrimary)
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Buscar no Planner", fontWeight = FontWeight.Bold, color = TextDark)
+                }
+            },
+            text = {
+                Column(modifier = Modifier.fillMaxWidth()) {
                     OutlinedTextField(
                         value = searchQuery,
                         onValueChange = { searchQuery = it },
-                        placeholder = { Text("Tarefas, hábitos, diário, notas, compras...", fontSize = 13.sp) },
-                        leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null, tint = RosePrimary) },
+                        placeholder = { Text("Tarefas, subtarefas, hábitos, diário, notas...") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(14.dp),
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedContainerColor = BgCream,
-                            unfocusedContainerColor = BgCream,
-                            focusedBorderColor = RosePrimary,
-                            unfocusedBorderColor = SandBeige
-                        )
+                        shape = RoundedCornerShape(14.dp)
                     )
-
                     Spacer(modifier = Modifier.height(10.dp))
 
                     if (searchQuery.trim().length < 2) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(vertical = 36.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                text = "Digite pelo menos 2 letras para pesquisar em todas as seções.",
-                                fontSize = 12.sp,
-                                color = TextMuted,
-                                textAlign = TextAlign.Center
-                            )
-                        }
-                    } else if (results.isEmpty()) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(vertical = 36.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                text = "Nenhum resultado encontrado para \"$searchQuery\".",
-                                fontSize = 13.sp,
-                                color = TextMuted,
-                                textAlign = TextAlign.Center
-                            )
-                        }
+                        Text(
+                            "Digite pelo menos 2 letras para pesquisar em todas as seções.",
+                            fontSize = 12.sp,
+                            color = TextMuted
+                        )
+                    } else if (searchResults.isEmpty()) {
+                        Text(
+                            "Nenhum resultado encontrado para \"$searchQuery\".",
+                            fontSize = 13.sp,
+                            color = TextMuted
+                        )
                     } else {
                         LazyColumn(
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                            modifier = Modifier.weight(1f, fill = false)
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 320.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            items(results) { res ->
-                                Column(
+                            items(searchResults) { res ->
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = BgCream,
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .clip(RoundedCornerShape(14.dp))
-                                        .background(BgCream)
                                         .clickable {
                                             if (res.targetDate != null) selectedDate = res.targetDate
-                                            if (res.targetSection != null) activeSection = res.targetSection
+                                            if (res.targetSection != null) selectedSection = res.targetSection
                                             viewMode = PlannerViewMode.DIARIO
                                             showSearchDialog = false
                                         }
-                                        .padding(11.dp)
                                 ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(6.dp))
-                                            .background(res.badgeColor.copy(alpha = 0.14f))
-                                            .padding(horizontal = 7.dp, vertical = 2.dp)
-                                    ) {
+                                    Column(modifier = Modifier.padding(10.dp)) {
+                                        Surface(
+                                            shape = RoundedCornerShape(6.dp),
+                                            color = res.badgeColor.copy(alpha = 0.16f)
+                                        ) {
+                                            Text(
+                                                res.categoryLabel,
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = res.badgeColor,
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                            )
+                                        }
+                                        Spacer(modifier = Modifier.height(4.dp))
                                         Text(
-                                            text = res.categoryLabel,
-                                            fontSize = 10.sp,
-                                            fontWeight = FontWeight.Bold,
-                                            color = res.badgeColor
+                                            res.title,
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = TextDark
                                         )
-                                    }
-                                    Spacer(modifier = Modifier.height(4.dp))
-                                    Text(
-                                        text = res.title,
-                                        fontSize = 14.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = TextDark,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    if (res.subtitle.isNotBlank()) {
-                                        Text(
-                                            text = res.subtitle,
-                                            fontSize = 12.sp,
-                                            color = TextMuted,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
+                                        if (res.subtitle.isNotBlank()) {
+                                            Text(
+                                                res.subtitle,
+                                                fontSize = 12.sp,
+                                                color = TextMuted,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
                                     }
                                 }
                             }
                         }
                     }
                 }
+            },
+            confirmButton = {
+                TextButton(onClick = { showSearchDialog = false }) {
+                    Text("Fechar", color = RosePrimary, fontWeight = FontWeight.Bold)
+                }
             }
-        }
+        )
     }
 
-    // ==================== DIALOG DE PRIVACIDADE, PDF & BACKUP ====================
+    // ==================== DIÁLOGO DE BACKUP, PRIVACIDADE & NOTIFICAÇÕES ====================
     if (showBackupDialog) {
-        val currentYm = YearMonth.from(selectedDate)
-        val localePt = Locale("pt", "BR")
-        val currentMonthName = currentYm.month.getDisplayName(TextStyle.FULL, localePt)
-            .replaceFirstChar { it.uppercase() }
-
+        val exactAlarmAllowed = remember { ReminderScheduler.canScheduleExactAlarms(context) }
         AlertDialog(
             onDismissRequest = { showBackupDialog = false },
             containerColor = CardWhite,
             title = {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Rounded.Tune, contentDescription = null, tint = RosePrimary)
+                    Icon(Icons.Rounded.Security, contentDescription = null, tint = RosePrimary)
                     Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = "Privacidade, PDF & Backup",
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 17.sp,
-                        color = TextDark
-                    )
+                    Text("Backup & Privacidade", fontWeight = FontWeight.Bold, color = TextDark)
                 }
             },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(BgCream)
-                            .padding(horizontal = 12.dp, vertical = 8.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = BgCream,
+                        modifier = Modifier.fillMaxWidth()
                     ) {
                         Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.weight(1f)
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Icon(Icons.Rounded.Fingerprint, contentDescription = null, tint = RosePrimary, modifier = Modifier.size(20.dp))
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Column {
+                            Icon(Icons.Rounded.Fingerprint, contentDescription = null, tint = RosePrimary)
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "Bloqueio por Biometria",
+                                    "Bloqueio por Biometria / Senha",
                                     fontSize = 13.sp,
                                     fontWeight = FontWeight.Bold,
                                     color = TextDark
                                 )
                                 Text(
-                                    text = "Exigir digital/rosto ao abrir",
+                                    "Protege diário, fotos e ciclo menstrual ao abrir o app",
                                     fontSize = 11.sp,
                                     color = TextMuted
                                 )
                             }
+                            Switch(
+                                checked = biometricLockEnabled,
+                                onCheckedChange = { onToggleBiometricLock(it) },
+                                colors = SwitchDefaults.colors(checkedTrackColor = RosePrimary)
+                            )
                         }
-                        Switch(
-                            checked = isBiometricEnabled,
-                            onCheckedChange = { wantEnable ->
-                                if (wantEnable) {
-                                    if (!BiometricLockHelper.canAuthenticate(context)) {
-                                        Toast.makeText(
-                                            context,
-                                            "Cadastre uma digital ou senha nas configurações do aparelho primeiro.",
-                                            Toast.LENGTH_LONG
-                                        ).show()
-                                    } else if (activity != null) {
-                                        BiometricLockHelper.authenticate(
-                                            activity = activity,
-                                            title = "Ativar Bloqueio Biométrico",
-                                            subtitle = "Confirme sua identidade para ativar a proteção",
-                                            onSuccess = {
-                                                storage.setBiometricLockEnabled(true)
-                                                isBiometricEnabled = true
-                                                Toast.makeText(context, "Bloqueio biométrico ativado!", Toast.LENGTH_SHORT).show()
-                                            },
-                                            onError = { err ->
-                                                Toast.makeText(context, err, Toast.LENGTH_SHORT).show()
-                                            }
-                                        )
-                                    }
-                                } else {
-                                    storage.setBiometricLockEnabled(false)
-                                    isBiometricEnabled = false
-                                    Toast.makeText(context, "Bloqueio biométrico desativado.", Toast.LENGTH_SHORT).show()
+                    }
+
+                    if (!exactAlarmAllowed && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = TodaySoftBg,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { ReminderScheduler.openExactAlarmSettings(context) }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(12.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(Icons.Rounded.Alarm, contentDescription = null, tint = TodayAmber)
+                                Spacer(modifier = Modifier.width(10.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        "Ativar Alarmes Exatos",
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = TextDark
+                                    )
+                                    Text(
+                                        "Toque para permitir que medicações toquem no minuto exato.",
+                                        fontSize = 11.sp,
+                                        color = TextMuted
+                                    )
                                 }
-                            },
-                            colors = SwitchDefaults.colors(
-                                checkedThumbColor = Color.White,
-                                checkedTrackColor = RosePrimary
-                            )
-                        )
+                            }
+                        }
                     }
-
-                    Button(
-                        onClick = {
-                            showBackupDialog = false
-                            PlannerPdfExporter.exportAndShareMonthlyReport(
-                                context = context,
-                                yearMonth = currentYm,
-                                storage = storage,
-                                habits = habits,
-                                moodEntries = moodEntries,
-                                periodDays = periodDays,
-                                cycleDayLogs = cycleDayLogs,
-                                autoCycleLength = autoCycleLength
-                            )
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(14.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = MoodDotViolet)
-                    ) {
-                        Icon(Icons.Rounded.PictureAsPdf, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("Exportar Resumo PDF ($currentMonthName)", fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                    }
-
-                    HorizontalDivider(color = SandBeige)
 
                     Text(
-                        text = "Exporte ou restaure um arquivo completo com suas tarefas, hábitos, diário, fotos e ciclo.",
+                        "Exporte um arquivo completo (com tarefas, hábitos, ciclo, textos e fotos do diário) ou restaure um backup anterior.",
                         fontSize = 12.sp,
                         color = TextMuted
                     )
 
                     Button(
                         onClick = {
-                            showBackupDialog = false
-                            val todayTag = LocalDate.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd"))
-                            exportBackupLauncher.launch("MeuPlanner_Backup_$todayTag.json")
+                            val stamp = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd_HHmm"))
+                            exportBackupLauncher.launch("MeuPlanner_Backup_$stamp.json")
                         },
-                        modifier = Modifier.fillMaxWidth(),
+                        colors = ButtonDefaults.buttonColors(containerColor = RosePrimary),
                         shape = RoundedCornerShape(14.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = RosePrimary)
+                        modifier = Modifier.fillMaxWidth()
                     ) {
-                        Icon(Icons.Rounded.UploadFile, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Icon(Icons.Rounded.UploadFile, contentDescription = null)
                         Spacer(modifier = Modifier.width(8.dp))
-                        Text("Exportar Backup Completo (.json)", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                        Text("Exportar Backup Completo (.json)", fontWeight = FontWeight.SemiBold)
                     }
 
                     OutlinedButton(
                         onClick = {
-                            showBackupDialog = false
                             importBackupLauncher.launch(arrayOf("application/json", "*/*"))
                         },
-                        modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(14.dp),
-                        border = BorderStroke(1.dp, RosePrimary)
+                        modifier = Modifier.fillMaxWidth()
                     ) {
-                        Icon(Icons.Rounded.DownloadForOffline, contentDescription = null, tint = RosePrimary, modifier = Modifier.size(18.dp))
+                        Icon(Icons.Rounded.Download, contentDescription = null, tint = RosePrimary)
                         Spacer(modifier = Modifier.width(8.dp))
-                        Text("Restaurar Backup (.json)", fontWeight = FontWeight.Bold, fontSize = 13.sp, color = RosePrimary)
+                        Text("Importar / Restaurar Backup", color = RosePrimary, fontWeight = FontWeight.SemiBold)
                     }
                 }
             },
@@ -975,359 +923,4 @@ fun PlannerMainScreen(
             }
         )
     }
-
-    Scaffold(
-        containerColor = BgCream,
-        topBar = {
-            PlannerHeader(
-                selectedDate = selectedDate,
-                viewMode = viewMode,
-                onViewModeChange = { viewMode = it },
-                onOpenSearchClick = { showSearchDialog = true },
-                onOpenBackupClick = { showBackupDialog = true }
-            )
-        }
-    ) { paddingValues ->
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(paddingValues)
-        ) {
-            when (viewMode) {
-                PlannerViewMode.DIARIO -> DailyViewWithPager(
-                    selectedDate = selectedDate,
-                    onDateChange = { selectedDate = it },
-                    onGoToToday = { selectedDate = LocalDate.now() },
-                    activeSection = activeSection,
-                    onSectionChange = { activeSection = it },
-                    storage = storage,
-                    dailySyncVersion = dailySyncVersion,
-                    exactAlarmAllowed = exactAlarmAllowed,
-                    overdueCount = pastPendingTasks.size,
-                    onOpenOverdueModal = { showOverdueModal = true },
-                    onQuickMoveOverdueToToday = {
-                        moveOverdueTasks(pastPendingTasks, LocalDate.now())
-                        selectedDate = LocalDate.now()
-                    },
-                    onDailyTasksModified = {
-                        pastPendingTasks = scanPastPendingTasks(storage)
-                    },
-                    undatedTasks = undatedTasks,
-                    onSaveUndatedTasks = { storage.saveCheckList("undated_tasks", undatedTasks) },
-                    medicationReminders = medicationReminders,
-                    onSaveMedications = { storage.saveMedications(medicationReminders) },
-                    workTasks = workTasks,
-                    onSaveWorkTasks = { storage.saveCheckList("work_tasks", workTasks) },
-                    homeRoutines = homeRoutines,
-                    onSaveHomeRoutines = { storage.saveCheckList("home_routines", homeRoutines) },
-                    shoppingList = shoppingList,
-                    onSaveShoppingList = { storage.saveCheckList("shopping_list", shoppingList) },
-                    shoppingCategories = shoppingCategories,
-                    onSaveShoppingCategories = { storage.saveStringList("shopping_categories", shoppingCategories) },
-                    habits = habits,
-                    onSaveHabits = { storage.saveHabits(habits) },
-                    moodEntries = moodEntries,
-                    onSaveMoods = { storage.saveMoods(moodEntries) },
-                    notesList = notesList,
-                    onSaveNotes = { storage.saveNotes(notesList) },
-                    noteCategories = noteCategories,
-                    onSaveNoteCategories = { storage.saveStringList("note_categories", noteCategories) }
-                )
-
-                PlannerViewMode.MENSAL -> MonthlyView(
-                    selectedDate = selectedDate,
-                    onDateSelected = { pickedDate ->
-                        selectedDate = pickedDate
-                        viewMode = PlannerViewMode.DIARIO
-                    },
-                    onMonthChange = { selectedDate = it },
-                    storage = storage,
-                    habits = habits,
-                    moodEntries = moodEntries,
-                    periodDays = periodDays,
-                    onSetPeriodDay = { date, isPeriod ->
-                        val iso = date.toString()
-                        if (isPeriod) {
-                            if (!periodDays.contains(iso)) periodDays.add(iso)
-                        } else {
-                            periodDays.remove(iso)
-                        }
-                        storage.savePeriodDays(periodDays.toSet())
-                    },
-                    cycleDayLogs = cycleDayLogs,
-                    onSaveCycleDayLog = { date, log ->
-                        val iso = date.toString()
-                        if (log.hasAnyDetail()) cycleDayLogs[iso] = log
-                        else cycleDayLogs.remove(iso)
-                        storage.saveCycleDayLogs(cycleDayLogs)
-                    },
-                    autoCycleLength = autoCycleLength,
-                    isCycleCalculatedFromHistory = isCycleCalculatedFromHistory
-                )
-
-                PlannerViewMode.ANUAL -> AnnualView(
-                    selectedDate = selectedDate,
-                    onYearChange = { newYear -> selectedDate = selectedDate.withYear(newYear) },
-                    onMonthSelected = { pickedMonth ->
-                        selectedDate = selectedDate.withMonth(pickedMonth.value).withDayOfMonth(1)
-                        viewMode = PlannerViewMode.MENSAL
-                    },
-                    storage = storage,
-                    periodDays = periodDays,
-                    autoCycleLength = autoCycleLength,
-                    isCycleCalculatedFromHistory = isCycleCalculatedFromHistory
-                )
-            }
-        }
-    }
-}
-
-// ==================== CABEÇALHO & COMPONENTES COMPARTILHADOS ====================
-@Composable
-fun PlannerHeader(
-    selectedDate: LocalDate,
-    viewMode: PlannerViewMode,
-    onViewModeChange: (PlannerViewMode) -> Unit,
-    onOpenSearchClick: () -> Unit,
-    onOpenBackupClick: () -> Unit
-) {
-    val localePt = Locale("pt", "BR")
-    val monthName = selectedDate.month.getDisplayName(TextStyle.FULL, localePt)
-        .replaceFirstChar { it.uppercase() }
-
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(BgCream)
-            .statusBarsPadding()
-            .padding(horizontal = 20.dp, vertical = 12.dp)
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = "Meu Planner",
-                    fontSize = 24.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = TextDark
-                )
-                Text(
-                    text = if (viewMode == PlannerViewMode.ANUAL) "Visão Geral de ${selectedDate.year}"
-                    else "$monthName de ${selectedDate.year}",
-                    fontSize = 14.sp,
-                    color = TextMuted
-                )
-            }
-
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                IconButton(
-                    onClick = onOpenSearchClick,
-                    modifier = Modifier
-                        .size(40.dp)
-                        .clip(CircleShape)
-                        .background(CardWhite)
-                        .border(1.dp, SandBeige, CircleShape)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Search,
-                        contentDescription = "Buscar",
-                        tint = RosePrimary,
-                        modifier = Modifier.size(20.dp)
-                    )
-                }
-
-                IconButton(
-                    onClick = onOpenBackupClick,
-                    modifier = Modifier
-                        .size(40.dp)
-                        .clip(CircleShape)
-                        .background(RoseLight)
-                        .border(1.dp, RosePrimary.copy(alpha = 0.25f), CircleShape)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Tune,
-                        contentDescription = "Privacidade, PDF & Backup",
-                        tint = RosePrimary,
-                        modifier = Modifier.size(20.dp)
-                    )
-                }
-            }
-        }
-
-        Spacer(modifier = Modifier.height(14.dp))
-
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(16.dp))
-                .background(SandBeige)
-                .padding(4.dp),
-            horizontalArrangement = Arrangement.SpaceEvenly
-        ) {
-            PlannerViewMode.entries.forEach { mode ->
-                val isSelected = viewMode == mode
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(if (isSelected) CardWhite else Color.Transparent)
-                        .clickable { onViewModeChange(mode) }
-                        .padding(vertical = 8.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(
-                            imageVector = mode.icon,
-                            contentDescription = mode.label,
-                            modifier = Modifier.size(16.dp),
-                            tint = if (isSelected) RosePrimary else TextMuted
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = mode.label,
-                            fontSize = 13.sp,
-                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                            color = if (isSelected) RosePrimary else TextMuted
-                        )
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-fun SectionBanner(title: String, subtitle: String, accentColor: Color) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(18.dp))
-            .background(accentColor.copy(alpha = 0.14f))
-            .padding(horizontal = 16.dp, vertical = 12.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Box(
-            modifier = Modifier
-                .width(4.dp)
-                .height(34.dp)
-                .clip(CircleShape)
-                .background(accentColor)
-        )
-        Spacer(modifier = Modifier.width(12.dp))
-        Column {
-            Text(text = title, fontWeight = FontWeight.Bold, fontSize = 16.sp, color = TextDark)
-            Text(text = subtitle, fontSize = 12.sp, color = TextMuted)
-        }
-    }
-}
-
-@Composable
-fun CategorySelectorRow(
-    categories: List<String>,
-    selectedCategory: String,
-    accentColor: Color,
-    onSelectCategory: (String) -> Unit,
-    onOpenNewCategoryDialog: () -> Unit,
-    onDeleteCategory: (String) -> Unit
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .horizontalScroll(rememberScrollState()),
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        categories.forEach { cat ->
-            val isSelected = selectedCategory == cat
-            Row(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(if (isSelected) accentColor else BgCream)
-                    .clickable { onSelectCategory(cat) }
-                    .padding(start = 10.dp, end = if (categories.size > 1) 6.dp else 10.dp, top = 6.dp, bottom = 6.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = cat,
-                    fontSize = 12.sp,
-                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                    color = if (isSelected) Color.White else TextDark
-                )
-                if (categories.size > 1) {
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Icon(
-                        imageVector = Icons.Rounded.Close,
-                        contentDescription = "Remover categoria",
-                        tint = if (isSelected) Color.White.copy(alpha = 0.85f) else TextMuted,
-                        modifier = Modifier
-                            .size(14.dp)
-                            .clickable { onDeleteCategory(cat) }
-                    )
-                }
-            }
-        }
-
-        Row(
-            modifier = Modifier
-                .clip(RoundedCornerShape(12.dp))
-                .background(accentColor.copy(alpha = 0.14f))
-                .clickable { onOpenNewCategoryDialog() }
-                .padding(horizontal = 10.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Icon(Icons.Rounded.Add, contentDescription = "Nova categoria", tint = accentColor, modifier = Modifier.size(15.dp))
-            Spacer(modifier = Modifier.width(3.dp))
-            Text("Nova", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = accentColor)
-        }
-    }
-}
-
-@Composable
-fun NewCategoryDialog(
-    title: String,
-    placeholder: String,
-    accentColor: Color,
-    onDismiss: () -> Unit,
-    onConfirm: (String) -> Unit
-) {
-    var categoryName by remember { mutableStateOf("") }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = CardWhite,
-        title = { Text(text = title, fontWeight = FontWeight.Bold, fontSize = 17.sp, color = TextDark) },
-        text = {
-            OutlinedTextField(
-                value = categoryName,
-                onValueChange = { categoryName = it },
-                placeholder = { Text(placeholder, fontSize = 13.sp) },
-                singleLine = true,
-                shape = RoundedCornerShape(12.dp),
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedBorderColor = accentColor,
-                    unfocusedBorderColor = SandBeige
-                )
-            )
-        },
-        confirmButton = {
-            Button(
-                onClick = { if (categoryName.isNotBlank()) onConfirm(categoryName) },
-                colors = ButtonDefaults.buttonColors(containerColor = accentColor),
-                shape = RoundedCornerShape(10.dp)
-            ) {
-                Text("Criar")
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("Cancelar", color = TextMuted)
-            }
-        }
-    )
 }
