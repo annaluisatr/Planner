@@ -38,20 +38,25 @@ import java.time.format.DateTimeFormatter
 import java.time.format.TextStyle
 import java.util.Locale
 
+data class ShortcutNavigationTarget(
+    val viewMode: PlannerViewMode? = null,
+    val section: PlannerSection? = null
+)
+
 class MainActivity : FragmentActivity() {
 
-    private var initialShortcutSection by mutableStateOf<PlannerSection?>(null)
+    private var initialShortcutTarget by mutableStateOf<ShortcutNavigationTarget?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        initialShortcutSection = parseShortcutIntent(intent)
+        initialShortcutTarget = parseShortcutIntent(intent)
         PlannerStorage(this).rescheduleAllActiveReminders()
         setContent {
             PlannerAppTheme {
                 PlannerRootApp(
                     activity = this,
-                    shortcutSection = initialShortcutSection,
-                    onShortcutConsumed = { initialShortcutSection = null }
+                    shortcutTarget = initialShortcutTarget,
+                    onShortcutConsumed = { initialShortcutTarget = null }
                 )
             }
         }
@@ -60,14 +65,29 @@ class MainActivity : FragmentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        parseShortcutIntent(intent)?.let { section ->
-            initialShortcutSection = section
+        parseShortcutIntent(intent)?.let { target ->
+            initialShortcutTarget = target
         }
     }
 
-    private fun parseShortcutIntent(intent: Intent?): PlannerSection? {
-        val target = intent?.getStringExtra("shortcut_section") ?: return null
-        return PlannerSection.entries.find { it.name.equals(target, ignoreCase = true) }
+    private fun parseShortcutIntent(intent: Intent?): ShortcutNavigationTarget? {
+        if (intent == null) return null
+        val sectionExtra = intent.getStringExtra("open_section")
+            ?: intent.getStringExtra("shortcut_section")
+        val viewExtra = intent.getStringExtra("open_view")
+
+        val targetSection = sectionExtra?.let { name ->
+            PlannerSection.entries.find { it.name.equals(name, ignoreCase = true) }
+        }
+        val targetView = viewExtra?.let { name ->
+            PlannerViewMode.entries.find { it.name.equals(name, ignoreCase = true) }
+        }
+
+        return if (targetSection != null || targetView != null) {
+            ShortcutNavigationTarget(viewMode = targetView, section = targetSection)
+        } else {
+            null
+        }
     }
 }
 
@@ -75,7 +95,7 @@ class MainActivity : FragmentActivity() {
 @Composable
 fun PlannerRootApp(
     activity: FragmentActivity,
-    shortcutSection: PlannerSection?,
+    shortcutTarget: ShortcutNavigationTarget?,
     onShortcutConsumed: () -> Unit
 ) {
     val context = LocalContext.current
@@ -189,11 +209,11 @@ fun PlannerRootApp(
     var selectedSection by remember { mutableStateOf(PlannerSection.TAREFAS) }
     var syncVersion by remember { mutableIntStateOf(0) }
 
-    LaunchedEffect(shortcutSection) {
-        if (shortcutSection != null) {
+    LaunchedEffect(shortcutTarget) {
+        if (shortcutTarget != null) {
             selectedDate = LocalDate.now()
-            viewMode = PlannerViewMode.DIARIO
-            selectedSection = shortcutSection
+            viewMode = shortcutTarget.viewMode ?: PlannerViewMode.DIARIO
+            shortcutTarget.section?.let { selectedSection = it }
             onShortcutConsumed()
         }
     }
@@ -347,9 +367,8 @@ fun PlannerRootApp(
         }
     }
 
-    val periodSnapshot = periodDays.toList()
-    val (autoCycleLength, isCycleLearned) = remember(periodSnapshot) {
-        calculateAutomaticCycleLength(periodSnapshot, fallbackLength = 28)
+    val (autoCycleLength, isCycleLearned) = remember(periodDays.toList()) {
+        calculateAutomaticCycleLength(periodDays.toList(), fallbackLength = 28)
     }
 
     val exportBackupLauncher = rememberLauncherForActivityResult(
@@ -550,7 +569,7 @@ fun PlannerRootApp(
                     },
                     storage = storage,
                     syncVersion = syncVersion,
-                    periodDays = periodSnapshot,
+                    periodDays = periodDays,
                     autoCycleLength = autoCycleLength,
                     isCycleCalculatedFromHistory = isCycleLearned
                 )
@@ -567,7 +586,7 @@ fun PlannerRootApp(
                     onDailyDataChanged = { syncVersion++ },
                     habits = habits,
                     moodEntries = moodEntries,
-                    periodDays = periodSnapshot,
+                    periodDays = periodDays,
                     cycleDayLogs = cycleDayLogs,
                     autoCycleLength = autoCycleLength,
                     isCycleCalculatedFromHistory = isCycleLearned,
@@ -579,9 +598,11 @@ fun PlannerRootApp(
                             periodDays.remove(iso)
                         }
                         storage.savePeriodDays(periodDays.toSet())
+                        syncVersion++
                     },
                     onSaveCycleLogs = {
                         storage.saveCycleDayLogs(cycleDayLogs)
+                        syncVersion++
                     }
                 )
 
@@ -597,7 +618,7 @@ fun PlannerRootApp(
                     onDataChanged = { syncVersion++ },
                     habits = habits,
                     medications = medications,
-                    periodDays = periodSnapshot,
+                    periodDays = periodDays,
                     cycleLength = autoCycleLength
                 )
 
@@ -813,7 +834,7 @@ fun PlannerRootApp(
                                 storage = storage,
                                 habits = habits,
                                 moodEntries = moodEntries,
-                                periodDays = periodSnapshot,
+                                periodDays = periodDays.toList(),
                                 cycleDayLogs = cycleDayLogs,
                                 autoCycleLength = autoCycleLength
                             )
