@@ -45,8 +45,8 @@ fun AnnualView(
     isCycleCalculatedFromHistory: Boolean
 ) {
     val year = selectedYear
-    val localePt = Locale("pt", "BR")
-    val now = LocalDate.now()
+    val localePt = remember { Locale("pt", "BR") }
+    val now = remember(selectedYear) { LocalDate.now() }
 
     val annualGoalsKey = "annual_goals_$year"
     val annualGoals = remember(year) {
@@ -571,7 +571,7 @@ fun CycleDayDetailDialog(
     onDismiss: () -> Unit,
     onSave: (Boolean, CycleDayLog) -> Unit
 ) {
-    val localePt = Locale("pt", "BR")
+    val localePt = remember { Locale("pt", "BR") }
     val formattedDay = date.format(DateTimeFormatter.ofPattern("dd 'de' MMMM 'de' yyyy", localePt))
 
     var periodChecked by remember { mutableStateOf(isPeriodDay) }
@@ -1005,12 +1005,13 @@ fun MonthlyView(
     isCycleCalculatedFromHistory: Boolean
 ) {
     val context = LocalContext.current
+    val today = remember(yearMonth, selectedDate) { LocalDate.now() }
     val daysInMonth = yearMonth.lengthOfMonth()
     val firstDayOfWeek = yearMonth.atDay(1).dayOfWeek.value % 7
     val weekDays = listOf("Dom", "Seg", "Ter", "Qua", "Qui", "Sex", "Sáb")
     val monthPrefix = yearMonth.toString()
 
-    val localePt = Locale("pt", "BR")
+    val localePt = remember { Locale("pt", "BR") }
     val monthName = yearMonth.month.getDisplayName(TextStyle.FULL, localePt)
         .replaceFirstChar { it.uppercase() }
 
@@ -1184,7 +1185,7 @@ fun MonthlyView(
                                 val isPredictedPeriod = !isPeriod && predictedPeriodDates.contains(cellDate)
                                 val isFertile = !isPeriod && !isPredictedPeriod && predictedFertileDates.contains(cellDate)
                                 val isSelected = cellDate == selectedDate
-                                val isToday = cellDate == LocalDate.now()
+                                val isToday = cellDate == today
 
                                 val dayCycleLog = cycleDayLogs[cellIso]
                                 val hasCycleLog = dayCycleLog?.hasAnyDetail() == true
@@ -1367,7 +1368,7 @@ fun MonthlyView(
 
                     OutlinedButton(
                         onClick = {
-                            val target = if (YearMonth.from(selectedDate) == yearMonth) selectedDate else LocalDate.now()
+                            val target = if (YearMonth.from(selectedDate) == yearMonth) selectedDate else today
                             cycleDetailDialogDate = target
                         },
                         modifier = Modifier.weight(0.9f),
