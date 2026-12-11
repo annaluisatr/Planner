@@ -39,6 +39,7 @@ import java.io.OutputStreamWriter
 import java.time.DayOfWeek
 import java.time.LocalDate
 import java.time.LocalDateTime
+import java.time.Month
 import java.time.YearMonth
 import java.time.format.DateTimeFormatter
 import java.time.format.TextStyle
@@ -641,11 +642,11 @@ fun PlannerMainScreen(
                 PlannerViewMode.MENSAL -> {
                     MonthlyView(
                         displayedMonth = currentMonth.atDay(1),
-                        onMonthChange = { newMonthDate ->
+                        onMonthChange = { newMonthDate: LocalDate ->
                             currentMonth = YearMonth.from(newMonthDate)
                         },
                         selectedDate = selectedDate,
-                        onDateSelected = { dayDate ->
+                        onDateSelected = { dayDate: LocalDate ->
                             selectedDate = dayDate
                             viewMode = PlannerViewMode.DIARIO
                         },
@@ -653,7 +654,7 @@ fun PlannerMainScreen(
                         habits = habits,
                         moodEntries = moodEntries,
                         periodDays = periodDays,
-                        onSetPeriodDay = { dayDate, isPeriod ->
+                        onSetPeriodDay = { dayDate: LocalDate, isPeriod: Boolean ->
                             val iso = dayDate.toString()
                             if (isPeriod) {
                                 if (!periodDays.contains(iso)) periodDays.add(iso)
@@ -663,7 +664,7 @@ fun PlannerMainScreen(
                             storage.savePeriodDays(periodDays.toSet())
                         },
                         cycleDayLogs = cycleDayLogs,
-                        onSaveCycleDayLog = { dayDate, log ->
+                        onSaveCycleDayLog = { dayDate: LocalDate, log: CycleDayLog ->
                             val iso = dayDate.toString()
                             if (log.hasAnyDetail()) cycleDayLogs[iso] = log
                             else cycleDayLogs.remove(iso)
@@ -679,7 +680,7 @@ fun PlannerMainScreen(
                         displayedYear = selectedYear,
                         onYearChange = { selectedYear = it },
                         selectedDate = selectedDate,
-                        onMonthSelected = { monthEnum ->
+                        onMonthSelected = { monthEnum: Month ->
                             currentMonth = YearMonth.of(selectedYear, monthEnum)
                             viewMode = PlannerViewMode.MENSAL
                         },
