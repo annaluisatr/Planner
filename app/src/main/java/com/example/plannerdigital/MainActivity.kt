@@ -730,6 +730,7 @@ fun PlannerMainScreen(
                             selectedYear = newYearMonth.year
                         },
                         storage = storage,
+                        syncVersion = dailySyncVersion,
                         habits = habits,
                         moodEntries = moodEntries,
                         periodDays = periodDays,
@@ -765,6 +766,7 @@ fun PlannerMainScreen(
                             viewMode = PlannerViewMode.MENSAL
                         },
                         storage = storage,
+                        syncVersion = dailySyncVersion,
                         periodDays = periodDays,
                         autoCycleLength = autoCycleLength,
                         isCycleCalculatedFromHistory = isCycleLearned
