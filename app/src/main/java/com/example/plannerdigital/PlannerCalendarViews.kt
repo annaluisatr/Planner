@@ -1596,34 +1596,55 @@ fun DaySummaryPopupDialog(
                     if (dayTasks.isEmpty()) {
                         Text("Nenhuma tarefa registrada para esta data.", fontSize = 12.sp, color = TextMuted)
                     } else {
-                        dayTasks.forEachIndexed { idx, task ->
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(BgCream)
-                                    .padding(horizontal = 6.dp, vertical = 2.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                IconButton(
-                                    onClick = {
-                                        val updated = task.copy(isDone = !task.isDone)
-                                        dayTasks[idx] = updated
-                                        storage.saveCheckList(tasksKey, dayTasks)
-                                        if (updated.isDone) {
-                                            ReminderScheduler.cancelReminder(context, updated.id)
-                                        }
-                                        onDailyDataChanged()
-                                    },
-                                    modifier = Modifier.size(28.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = if (task.isDone) Icons.Rounded.CheckCircle else Icons.Rounded.RadioButtonUnchecked,
-                                        contentDescription = null,
-                                        tint = if (task.isDone) SageAccent else TaskDotBlue,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                }
+                        
+                                dayTasks.forEachIndexed { idx, task ->
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(BgCream)
+            .padding(horizontal = 6.dp, vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        IconButton(
+            onClick = {
+                val updated = task.copy(isDone = !task.isDone)
+                dayTasks[idx] = updated
+                storage.saveCheckList(tasksKey, dayTasks)
+                if (updated.isDone) {
+                    ReminderScheduler.cancelReminder(context, updated.id)
+                }
+                onDailyDataChanged()
+            },
+            modifier = Modifier.size(28.dp)
+        ) {
+            Icon(
+                imageVector = if (task.isDone) Icons.Rounded.CheckCircle else Icons.Rounded.RadioButtonUnchecked,
+                contentDescription = null,
+                tint = if (task.isDone) SageAccent else TaskDotBlue,
+                modifier = Modifier.size(18.dp)
+            )
+        }
+        Text(
+            text = task.text,
+            fontSize = 12.sp,
+            color = if (task.isDone) TextMuted else TextDark,
+            textDecoration = if (task.isDone) TextDecoration.LineThrough else TextDecoration.None,
+            modifier = Modifier.weight(1f)
+        )
+        IconButton(
+            onClick = {
+                storage.deleteDailyTaskWithRecurrence(task, date)
+                dayTasks.removeAt(idx)
+                onDailyDataChanged()
+            },
+            modifier = Modifier.size(26.dp)
+        ) {
+            Icon(Icons.Rounded.Close, contentDescription = "Remover", tint = TextMuted, modifier = Modifier.size(15.dp))
+        }
+    }
+}
+
                                 Text(
                                     text = task.text,
                                     fontSize = 12.sp,
