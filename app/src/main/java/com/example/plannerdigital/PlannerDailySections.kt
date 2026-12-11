@@ -1014,6 +1014,14 @@ fun TasksSectionCard(
                     if (idx >= 0) {
                         dailyTasks[idx] = updatedItem
                         onSaveDaily()
+                        val ruleId = updatedItem.recurringRuleId
+                        if (ruleId != null && updatedItem.text != targetItem.text) {
+                            val rIdx = recurringRules.indexOfFirst { it.id == ruleId }
+                            if (rIdx >= 0) {
+                                recurringRules[rIdx] = recurringRules[rIdx].copy(text = updatedItem.text)
+                                onSaveRecurringRules()
+                            }
+                        }
                         ReminderScheduler.cancelReminder(context, targetItem.id)
                         if (!updatedItem.isDone && updatedItem.reminderTime.contains(":")) {
                             val parts = updatedItem.reminderTime.split(":")
@@ -1036,6 +1044,7 @@ fun TasksSectionCard(
             }
         )
     }
+
 
     if (showMigrateDialog) {
         val selectedIds = remember(pastPendingTasks) {
