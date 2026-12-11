@@ -169,7 +169,8 @@ data class RecurringTaskRule(
     val text: String,
     val recurrence: TaskRecurrence,
     val startDateIso: String,
-    val isPaused: Boolean = false
+    val isPaused: Boolean = false,
+    val excludedDatesIso: List<String> = emptyList()
 )
 
 data class SubTaskItem(
