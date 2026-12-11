@@ -58,6 +58,7 @@ fun PlannerAppTheme(content: @Composable () -> Unit) {
 
 enum class PlannerViewMode(val label: String, val icon: ImageVector) {
     DIARIO("Diário", Icons.Rounded.Today),
+    SEMANAL("Semanal", Icons.Rounded.ViewWeek),
     MENSAL("Mensal", Icons.Rounded.CalendarMonth),
     ANUAL("Anual", Icons.Rounded.DateRange)
 }
@@ -72,7 +73,7 @@ enum class PlannerSection(
     TAREFAS(
         "Tarefas",
         "Lista de Tarefas do Dia",
-        "Organize prioridades, recorrências, horários e pendências sem data",
+        "Organize prioridades, subtarefas, recorrências e pendências",
         Icons.Rounded.CheckCircleOutline,
         RosePrimary
     ),
@@ -121,7 +122,7 @@ enum class PlannerSection(
     LEMBRETES(
         "Lembretes",
         "Medicações & Alertas",
-        "Receba notificações no horário certo para remédios e avisos",
+        "Receba notificações no horário e frequência personalizados",
         Icons.Rounded.NotificationsActive,
         MedTeal
     )
@@ -137,6 +138,18 @@ enum class TaskRecurrence(val code: String, val label: String) {
     companion object {
         fun fromCode(code: String): TaskRecurrence =
             entries.find { it.code == code } ?: NONE
+    }
+}
+
+enum class MedicationScheduleType(val code: String, val label: String) {
+    DAILY("DAILY", "Todos os dias"),
+    WEEKDAYS("WEEKDAYS", "Dias da semana"),
+    INTERVAL_HOURS("INTERVAL_HOURS", "A cada X horas"),
+    CYCLE_21_7("CYCLE_21_7", "Ciclo (21 dias + 7 pausa)");
+
+    companion object {
+        fun fromCode(code: String): MedicationScheduleType =
+            entries.find { it.code == code } ?: DAILY
     }
 }
 
@@ -159,6 +172,12 @@ data class RecurringTaskRule(
     val isPaused: Boolean = false
 )
 
+data class SubTaskItem(
+    val id: Long = System.nanoTime(),
+    val text: String,
+    val isDone: Boolean = false
+)
+
 data class CheckItem(
     val id: Long = System.nanoTime(),
     val text: String,
@@ -166,7 +185,8 @@ data class CheckItem(
     val tag: String = "",
     val reminderTime: String = "",
     val recurrenceCode: String = "",
-    val priority: Int = 0 // 0 = Normal, 1 = Média, 2 = Alta
+    val priority: Int = 0, // 0 = Normal, 1 = Média, 2 = Alta
+    val subtasks: List<SubTaskItem> = emptyList()
 )
 
 data class PastPendingTask(
@@ -181,7 +201,13 @@ data class MedicationReminderItem(
     val hour: Int,
     val minute: Int,
     val isActive: Boolean = true,
-    val takenDates: MutableList<String> = mutableStateListOf()
+    val takenDates: MutableList<String> = mutableStateListOf(),
+    val scheduleTypeCode: String = MedicationScheduleType.DAILY.code,
+    val selectedDaysOfWeek: List<Int> = listOf(1, 2, 3, 4, 5, 6, 7), // DayOfWeek.value (1=Seg .. 7=Dom)
+    val intervalHours: Int = 8,
+    val cycleActiveDays: Int = 21,
+    val cyclePauseDays: Int = 7,
+    val startDateIso: String = LocalDate.now().toString()
 )
 
 data class HabitItem(
