@@ -641,13 +641,10 @@ fun PlannerMainScreen(
 
                 PlannerViewMode.MENSAL -> {
                     MonthlyView(
-                        currentMonth.atDay(1),
-                        onMonthChange = { newMonthDate: LocalDate ->
-                            currentMonth = YearMonth.from(newMonthDate)
-                        },
                         selectedDate = selectedDate,
                         onDateSelected = { dayDate: LocalDate ->
                             selectedDate = dayDate
+                            currentMonth = YearMonth.from(dayDate)
                             viewMode = PlannerViewMode.DIARIO
                         },
                         storage = storage,
@@ -677,11 +674,10 @@ fun PlannerMainScreen(
 
                 PlannerViewMode.ANUAL -> {
                     AnnualView(
-                        selectedYear,
-                        onYearChange = { selectedYear = it },
                         selectedDate = selectedDate,
                         onMonthSelected = { monthEnum: Month ->
                             currentMonth = YearMonth.of(selectedYear, monthEnum)
+                            selectedDate = currentMonth.atDay(1)
                             viewMode = PlannerViewMode.MENSAL
                         },
                         storage = storage,
