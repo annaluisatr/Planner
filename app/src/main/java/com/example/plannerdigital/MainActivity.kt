@@ -3,18 +3,16 @@ package com.example.plannerdigital
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -34,42 +32,26 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
-import java.io.BufferedReader
-import java.io.InputStreamReader
-import java.io.OutputStreamWriter
-import java.time.DayOfWeek
 import java.time.LocalDate
-import java.time.LocalDateTime
-import java.time.Month
 import java.time.YearMonth
 import java.time.format.DateTimeFormatter
 import java.time.format.TextStyle
-import java.time.temporal.TemporalAdjusters
 import java.util.Locale
 
 class MainActivity : FragmentActivity() {
-    private var shortcutSectionState = mutableStateOf<PlannerSection?>(null)
-    private var shortcutViewState = mutableStateOf<PlannerViewMode?>(null)
+
+    private var initialShortcutSection by mutableStateOf<PlannerSection?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-
-        val storage = PlannerStorage(this)
-        storage.rescheduleAllActiveReminders()
-        handleShortcutIntent(intent)
-
+        initialShortcutSection = parseShortcutIntent(intent)
+        PlannerStorage(this).rescheduleAllActiveReminders()
         setContent {
             PlannerAppTheme {
-                PlannerRootWithBiometricGate(
+                PlannerRootApp(
                     activity = this,
-                    shortcutSection = shortcutSectionState.value,
-                    shortcutView = shortcutViewState.value,
-                    onConsumeShortcut = {
-                        shortcutSectionState.value = null
-                        shortcutViewState.value = null
-                    }
+                    shortcutSection = initialShortcutSection,
+                    onShortcutConsumed = { initialShortcutSection = null }
                 )
             }
         }
@@ -78,66 +60,53 @@ class MainActivity : FragmentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        handleShortcutIntent(intent)
+        parseShortcutIntent(intent)?.let { section ->
+            initialShortcutSection = section
+        }
     }
 
-    private fun handleShortcutIntent(intent: Intent?) {
-        val secExtra = intent?.getStringExtra("open_section")
-        if (!secExtra.isNullOrBlank()) {
-            runCatching { PlannerSection.valueOf(secExtra) }.getOrNull()?.let { sec ->
-                shortcutSectionState.value = sec
-                shortcutViewState.value = PlannerViewMode.DIARIO
-            }
-        }
-        val viewExtra = intent?.getStringExtra("open_view")
-        if (!viewExtra.isNullOrBlank()) {
-            runCatching { PlannerViewMode.valueOf(viewExtra) }.getOrNull()?.let { mode ->
-                shortcutViewState.value = mode
-            }
-        }
+    private fun parseShortcutIntent(intent: Intent?): PlannerSection? {
+        val target = intent?.getStringExtra("shortcut_section") ?: return null
+        return PlannerSection.entries.find { it.name.equals(target, ignoreCase = true) }
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun PlannerRootWithBiometricGate(
+fun PlannerRootApp(
     activity: FragmentActivity,
-    shortcutSection: PlannerSection? = null,
-    shortcutView: PlannerViewMode? = null,
-    onConsumeShortcut: () -> Unit = {}
+    shortcutSection: PlannerSection?,
+    onShortcutConsumed: () -> Unit
 ) {
-    val storage = remember { PlannerStorage(activity) }
-    var lockEnabled by remember { mutableStateOf(storage.isBiometricLockEnabled()) }
-    var isUnlocked by remember { mutableStateOf(!lockEnabled) }
-    var authErrorMsg by remember { mutableStateOf<String?>(null) }
+    val context = LocalContext.current
+    val storage = remember { PlannerStorage(context) }
+    val localePt = remember { Locale("pt", "BR") }
 
-    LaunchedEffect(lockEnabled) {
-        if (lockEnabled && !isUnlocked) {
-            if (BiometricLockHelper.canAuthenticate(activity)) {
-                BiometricLockHelper.authenticate(
-                    activity = activity,
-                    onSuccess = {
-                        authErrorMsg = null
-                        isUnlocked = true
-                    },
-                    onError = { err ->
-                        authErrorMsg = err
-                    }
-                )
-            } else {
-                isUnlocked = true
-            }
+    var biometricEnabled by remember { mutableStateOf(storage.isBiometricLockEnabled()) }
+    var isUnlocked by remember { mutableStateOf(!biometricEnabled || !BiometricLockHelper.canAuthenticate(context)) }
+    var authErrorText by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(biometricEnabled, isUnlocked) {
+        if (biometricEnabled && !isUnlocked && BiometricLockHelper.canAuthenticate(context)) {
+            BiometricLockHelper.authenticate(
+                activity = activity,
+                onSuccess = {
+                    authErrorText = null
+                    isUnlocked = true
+                },
+                onError = { err ->
+                    authErrorText = err
+                }
+            )
         }
     }
 
-    if (lockEnabled && !isUnlocked) {
-        Surface(
-            modifier = Modifier.fillMaxSize(),
-            color = BgCream
-        ) {
+    if (!isUnlocked) {
+        Surface(modifier = Modifier.fillMaxSize(), color = BgCream) {
             Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(32.dp),
+                    .padding(28.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.Center
             ) {
@@ -155,37 +124,35 @@ fun PlannerRootWithBiometricGate(
                         modifier = Modifier.size(40.dp)
                     )
                 }
-                Spacer(modifier = Modifier.height(20.dp))
+                Spacer(modifier = Modifier.height(18.dp))
                 Text(
                     text = "Meu Planner Protegido",
                     fontSize = 22.sp,
                     fontWeight = FontWeight.Bold,
                     color = TextDark
                 )
-                Spacer(modifier = Modifier.height(8.dp))
+                Spacer(modifier = Modifier.height(6.dp))
                 Text(
-                    text = "Use sua impressão digital, rosto ou senha do aparelho para acessar seu diário e ciclo.",
+                    text = "Use sua biometria ou senha do celular para acessar seu diário, ciclo e anotações.",
                     fontSize = 13.sp,
                     color = TextMuted
                 )
-                if (authErrorMsg != null) {
-                    Spacer(modifier = Modifier.height(12.dp))
-                    Text(
-                        text = authErrorMsg ?: "",
-                        fontSize = 12.sp,
-                        color = PeriodCoral
-                    )
+                if (authErrorText != null) {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Text(text = authErrorText!!, fontSize = 12.sp, color = PeriodCoral)
                 }
-                Spacer(modifier = Modifier.height(24.dp))
+                Spacer(modifier = Modifier.height(22.dp))
                 Button(
                     onClick = {
                         BiometricLockHelper.authenticate(
                             activity = activity,
                             onSuccess = {
-                                authErrorMsg = null
+                                authErrorText = null
                                 isUnlocked = true
                             },
-                            onError = { err -> authErrorMsg = err }
+                            onError = { err ->
+                                authErrorText = err
+                            }
                         )
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = RosePrimary),
@@ -194,64 +161,16 @@ fun PlannerRootWithBiometricGate(
                 ) {
                     Icon(Icons.Rounded.Fingerprint, contentDescription = null)
                     Spacer(modifier = Modifier.width(8.dp))
-                    Text("Desbloquear Agora", fontWeight = FontWeight.SemiBold)
+                    Text("Desbloquear Agora", fontWeight = FontWeight.Bold)
                 }
             }
         }
-    } else {
-        PlannerMainScreen(
-            shortcutSection = shortcutSection,
-            shortcutView = shortcutView,
-            onConsumeShortcut = onConsumeShortcut,
-            biometricLockEnabled = lockEnabled,
-            onToggleBiometricLock = { enabled ->
-                if (enabled) {
-                    if (BiometricLockHelper.canAuthenticate(activity)) {
-                        BiometricLockHelper.authenticate(
-                            activity = activity,
-                            title = "Ativar Bloqueio por Biometria",
-                            subtitle = "Confirme sua identidade para ativar a proteção",
-                            onSuccess = {
-                                storage.setBiometricLockEnabled(true)
-                                lockEnabled = true
-                                Toast.makeText(activity, "Bloqueio por biometria ativado!", Toast.LENGTH_SHORT).show()
-                            },
-                            onError = { err ->
-                                Toast.makeText(activity, err, Toast.LENGTH_SHORT).show()
-                            }
-                        )
-                    } else {
-                        Toast.makeText(
-                            activity,
-                            "Configure uma senha ou biometria nas configurações do Android primeiro.",
-                            Toast.LENGTH_LONG
-                        ).show()
-                    }
-                } else {
-                    storage.setBiometricLockEnabled(false)
-                    lockEnabled = false
-                    Toast.makeText(activity, "Bloqueio desativado.", Toast.LENGTH_SHORT).show()
-                }
-            }
-        )
+        return
     }
-}
 
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-fun PlannerMainScreen(
-    shortcutSection: PlannerSection? = null,
-    shortcutView: PlannerViewMode? = null,
-    onConsumeShortcut: () -> Unit = {},
-    biometricLockEnabled: Boolean = false,
-    onToggleBiometricLock: (Boolean) -> Unit = {}
-) {
-    val context = LocalContext.current
-    val storage = remember { PlannerStorage(context) }
-
-    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+    val notificationLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
-    ) { _ -> }
+    ) { }
 
     LaunchedEffect(Unit) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -260,156 +179,101 @@ fun PlannerMainScreen(
                 Manifest.permission.POST_NOTIFICATIONS
             ) == PackageManager.PERMISSION_GRANTED
             if (!granted) {
-                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                notificationLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
             }
         }
     }
 
-    var reloadTrigger by remember { mutableIntStateOf(0) }
-    var dailySyncVersion by remember { mutableIntStateOf(0) }
-
+    var selectedDate by remember { mutableStateOf(LocalDate.now()) }
     var viewMode by remember { mutableStateOf(PlannerViewMode.DIARIO) }
     var selectedSection by remember { mutableStateOf(PlannerSection.TAREFAS) }
-    var selectedDate by remember { mutableStateOf(LocalDate.now()) }
-    var currentMonth by remember { mutableStateOf(YearMonth.now()) }
-    var selectedYear by remember { mutableIntStateOf(LocalDate.now().year) }
+    var syncVersion by remember { mutableIntStateOf(0) }
 
-    LaunchedEffect(shortcutSection, shortcutView) {
-        if (shortcutSection != null || shortcutView != null) {
+    LaunchedEffect(shortcutSection) {
+        if (shortcutSection != null) {
             selectedDate = LocalDate.now()
-            currentMonth = YearMonth.now()
-            selectedYear = LocalDate.now().year
-            if (shortcutSection != null) selectedSection = shortcutSection
-            if (shortcutView != null) viewMode = shortcutView
-            onConsumeShortcut()
+            viewMode = PlannerViewMode.DIARIO
+            selectedSection = shortcutSection
+            onShortcutConsumed()
         }
     }
 
+    var searchQuery by remember { mutableStateOf("") }
     var showSearchDialog by remember { mutableStateOf(false) }
     var showBackupDialog by remember { mutableStateOf(false) }
-    var searchQuery by remember { mutableStateOf("") }
 
-    val localePt = Locale("pt", "BR")
-    val today = LocalDate.now()
-
-    val exportBackupLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.CreateDocument("application/json")
-    ) { uri: Uri? ->
-        if (uri != null) {
-            try {
-                val jsonContent = storage.exportAllToJson()
-                context.contentResolver.openOutputStream(uri)?.use { out ->
-                    OutputStreamWriter(out, Charsets.UTF_8).use { writer ->
-                        writer.write(jsonContent)
-                    }
-                }
-                Toast.makeText(context, "Backup (com fotos) salvo com sucesso!", Toast.LENGTH_LONG).show()
-            } catch (_: Exception) {
-                Toast.makeText(context, "Erro ao salvar arquivo de backup.", Toast.LENGTH_LONG).show()
-            }
+    val recurringRules = remember {
+        mutableStateListOf<RecurringTaskRule>().apply {
+            addAll(storage.loadRecurringRules())
         }
     }
 
-    val importBackupLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
-    ) { uri: Uri? ->
-        if (uri != null) {
-            try {
-                val sb = StringBuilder()
-                context.contentResolver.openInputStream(uri)?.use { input ->
-                    BufferedReader(InputStreamReader(input, Charsets.UTF_8)).use { reader ->
-                        var line = reader.readLine()
-                        while (line != null) {
-                            sb.append(line).append('\n')
-                            line = reader.readLine()
-                        }
-                    }
-                }
-                val ok = storage.importAllFromJson(sb.toString())
-                if (ok) {
-                    reloadTrigger++
-                    dailySyncVersion++
-                    Toast.makeText(context, "Dados e fotos restaurados com sucesso!", Toast.LENGTH_LONG).show()
-                    showBackupDialog = false
-                } else {
-                    Toast.makeText(context, "Arquivo inválido ou incompatível.", Toast.LENGTH_LONG).show()
-                }
-            } catch (_: Exception) {
-                Toast.makeText(context, "Não foi possível ler o arquivo selecionado.", Toast.LENGTH_LONG).show()
-            }
-        }
-    }
-
-    val recurringRules = remember(reloadTrigger, dailySyncVersion) {
-        mutableStateListOf<RecurringTaskRule>().apply { addAll(storage.loadRecurringRules()) }
-    }
-
-    val undatedTasks = remember(reloadTrigger) {
+    val undatedTasks = remember {
         mutableStateListOf<CheckItem>().apply {
             addAll(
                 storage.loadCheckList(
                     "undated_tasks",
                     listOf(
-                        CheckItem(text = "Organizar pasta de documentos"),
-                        CheckItem(text = "Pesquisar ideias de presente")
+                        CheckItem(text = "Organizar arquivos digitais"),
+                        CheckItem(text = "Ler 15 páginas de um livro")
                     )
                 )
             )
         }
     }
 
-    val workTasks = remember(reloadTrigger) {
+    val workTasks = remember {
         mutableStateListOf<CheckItem>().apply {
             addAll(
                 storage.loadCheckList(
                     "work_tasks",
                     listOf(
-                        CheckItem(text = "Revisar cronograma da semana", isDone = true, tag = "Planejamento"),
-                        CheckItem(text = "Responder e-mails pendentes", tag = "Comunicação")
+                        CheckItem(text = "Alinhar pauta da semana com a equipe", tag = "Reuniões"),
+                        CheckItem(text = "Revisar cronograma de entregas", tag = "Entregas")
                     )
                 )
             )
         }
     }
 
-    val homeRoutines = remember(reloadTrigger) {
+    val homeRoutines = remember {
         mutableStateListOf<CheckItem>().apply {
             addAll(
                 storage.loadCheckList(
                     "home_routines",
                     listOf(
                         CheckItem(text = "Trocar roupa de cama", tag = "Quarto"),
-                        CheckItem(text = "Organizar bancada da cozinha", isDone = true, tag = "Cozinha"),
-                        CheckItem(text = "Regar as plantas", tag = "Sala")
+                        CheckItem(text = "Organizar bancada da cozinha", tag = "Cozinha"),
+                        CheckItem(text = "Colocar roupas para lavar", tag = "Lavanderia")
                     )
                 )
             )
         }
     }
 
-    val shoppingList = remember(reloadTrigger) {
+    val shoppingList = remember {
         mutableStateListOf<CheckItem>().apply {
             addAll(
                 storage.loadCheckList(
                     "shopping_list",
                     listOf(
-                        CheckItem(text = "Frutas frescas e folhas", tag = "Hortifrúti"),
-                        CheckItem(text = "Café em grãos", isDone = true, tag = "Mercearia"),
-                        CheckItem(text = "Sabonete líquido", tag = "Higiene")
+                        CheckItem(text = "Frutas da estação", tag = "Hortifrúti"),
+                        CheckItem(text = "Café em pó", tag = "Mercearia"),
+                        CheckItem(text = "Sabão líquido", tag = "Limpeza")
                     )
                 )
             )
         }
     }
 
-    val notesList = remember(reloadTrigger) {
+    val notesList = remember {
         mutableStateListOf<NoteItem>().apply {
             addAll(
                 storage.loadNotes(
                     listOf(
                         NoteItem(
-                            title = "Ideias de Autocuidado",
-                            content = "Separar 20 minutos à noite para leitura sem celular e chá de camomila.",
+                            title = "Ideias para o fim de semana",
+                            content = "Caminhar ao ar livre pela manhã e preparar um almoço especial.",
                             date = "Hoje",
                             category = "Pessoal"
                         )
@@ -419,33 +283,14 @@ fun PlannerMainScreen(
         }
     }
 
-    val moodEntries = remember(reloadTrigger) {
-        mutableStateListOf<MoodEntry>().apply {
-            addAll(
-                storage.loadMoods(
-                    listOf(
-                        MoodEntry(
-                            isoDate = today.toString(),
-                            displayDate = "Hoje",
-                            moodEmoji = "🌸",
-                            moodLabel = "Grata",
-                            title = "Um começo leve",
-                            note = "Manhã tranquila e produtiva organizando as metas da semana."
-                        )
-                    )
-                )
-            )
-        }
-    }
-
-    val medications = remember(reloadTrigger) {
+    val medications = remember {
         mutableStateListOf<MedicationReminderItem>().apply {
             addAll(
                 storage.loadMedications(
                     listOf(
                         MedicationReminderItem(
-                            name = "Vitamina D",
-                            dosageOrNote = "1 cápsula após o café da manhã",
+                            name = "Vitamina D / Suplemento",
+                            dosageOrNote = "1 cápsula após o café",
                             hour = 8,
                             minute = 30,
                             isActive = false
@@ -456,37 +301,100 @@ fun PlannerMainScreen(
         }
     }
 
-    val habits = remember(reloadTrigger) {
+    val habits = remember {
         mutableStateListOf<HabitItem>().apply {
             addAll(
                 storage.loadHabits(
                     listOf(
-                        HabitItem(
-                            name = "Beber 2L de água",
-                            completedDates = mutableStateListOf(today.toString(), today.minusDays(1).toString())
-                        ),
-                        HabitItem(
-                            name = "15 min de leitura",
-                            completedDates = mutableStateListOf(today.toString())
-                        ),
+                        HabitItem(name = "Beber 2L de água"),
+                        HabitItem(name = "Exercício físico"),
                         HabitItem(name = "Skincare noturno"),
-                        HabitItem(name = "Alongamento / Treino")
+                        HabitItem(name = "Dormir antes das 23h")
                     )
                 )
             )
         }
     }
 
-    val periodDays = remember(reloadTrigger) {
-        mutableStateListOf<String>().apply { addAll(storage.loadPeriodDays()) }
+    val moodEntries = remember {
+        mutableStateListOf<MoodEntry>().apply {
+            addAll(
+                storage.loadMoods(
+                    listOf(
+                        MoodEntry(
+                            isoDate = LocalDate.now().toString(),
+                            displayDate = "Hoje",
+                            moodEmoji = "🌸",
+                            moodLabel = "Grata",
+                            title = "Um novo começo",
+                            note = "Organizando meus planos com leveza e clareza."
+                        )
+                    )
+                )
+            )
+        }
     }
 
-    val cycleDayLogs = remember(reloadTrigger) {
-        mutableStateMapOf<String, CycleDayLog>().apply { putAll(storage.loadCycleDayLogs()) }
+    val periodDays = remember {
+        mutableStateListOf<String>().apply {
+            addAll(storage.loadPeriodDays())
+        }
     }
 
-    val (autoCycleLength, isCycleLearned) = remember(periodDays.toList()) {
-        calculateAutomaticCycleLength(periodDays.toList(), fallbackLength = 28)
+    val cycleDayLogs = remember {
+        mutableStateMapOf<String, CycleDayLog>().apply {
+            putAll(storage.loadCycleDayLogs())
+        }
+    }
+
+    val periodSnapshot = periodDays.toList()
+    val (autoCycleLength, isCycleLearned) = remember(periodSnapshot) {
+        calculateAutomaticCycleLength(periodSnapshot, fallbackLength = 28)
+    }
+
+    val exportBackupLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        if (uri != null) {
+            try {
+                val json = storage.exportAllToJson()
+                context.contentResolver.openOutputStream(uri)?.use { out ->
+                    out.write(json.toByteArray(Charsets.UTF_8))
+                }
+                Toast.makeText(context, "Backup completo salvo com sucesso!", Toast.LENGTH_LONG).show()
+            } catch (_: Exception) {
+                Toast.makeText(context, "Não foi possível salvar o arquivo.", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    val importBackupLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            try {
+                val raw = context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+                if (raw != null && storage.importAllFromJson(raw)) {
+                    recurringRules.clear(); recurringRules.addAll(storage.loadRecurringRules())
+                    undatedTasks.clear(); undatedTasks.addAll(storage.loadCheckList("undated_tasks", emptyList()))
+                    workTasks.clear(); workTasks.addAll(storage.loadCheckList("work_tasks", emptyList()))
+                    homeRoutines.clear(); homeRoutines.addAll(storage.loadCheckList("home_routines", emptyList()))
+                    shoppingList.clear(); shoppingList.addAll(storage.loadCheckList("shopping_list", emptyList()))
+                    notesList.clear(); notesList.addAll(storage.loadNotes(emptyList()))
+                    medications.clear(); medications.addAll(storage.loadMedications(emptyList()))
+                    habits.clear(); habits.addAll(storage.loadHabits(emptyList()))
+                    moodEntries.clear(); moodEntries.addAll(storage.loadMoods(emptyList()))
+                    periodDays.clear(); periodDays.addAll(storage.loadPeriodDays())
+                    cycleDayLogs.clear(); cycleDayLogs.putAll(storage.loadCycleDayLogs())
+                    syncVersion++
+                    Toast.makeText(context, "Backup e fotos restaurados com sucesso!", Toast.LENGTH_LONG).show()
+                } else {
+                    Toast.makeText(context, "Arquivo de backup inválido.", Toast.LENGTH_SHORT).show()
+                }
+            } catch (_: Exception) {
+                Toast.makeText(context, "Erro ao ler o backup.", Toast.LENGTH_SHORT).show()
+            }
+        }
     }
 
     Scaffold(
@@ -497,7 +405,7 @@ fun PlannerMainScreen(
                     .fillMaxWidth()
                     .background(BgCream)
                     .statusBarsPadding()
-                    .padding(horizontal = 20.dp, vertical = 10.dp)
+                    .padding(horizontal = 20.dp, vertical = 12.dp)
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -511,94 +419,74 @@ fun PlannerMainScreen(
                             fontWeight = FontWeight.Bold,
                             color = TextDark
                         )
-                        val subtitleText = when (viewMode) {
-                            PlannerViewMode.DIARIO -> selectedDate.format(
-                                DateTimeFormatter.ofPattern("EEEE, d 'de' MMMM", localePt)
-                            ).replaceFirstChar { it.uppercase() }
-                            PlannerViewMode.SEMANAL -> {
-                                val fmt = DateTimeFormatter.ofPattern("dd/MM")
-                                val start = selectedDate.with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY))
-                                val end = start.plusDays(6)
-                                "Semana ${start.format(fmt)} a ${end.format(fmt)}"
-                            }
-                            PlannerViewMode.MENSAL -> currentMonth.month.getDisplayName(TextStyle.FULL, localePt)
-                                .replaceFirstChar { it.uppercase() } + " de ${currentMonth.year}"
-                            PlannerViewMode.ANUAL -> "Planejamento Anual • $selectedYear"
+                        val monthName = selectedDate.month.getDisplayName(TextStyle.FULL, localePt)
+                            .replaceFirstChar { it.uppercase() }
+                        val formattedSubtitle = when (viewMode) {
+                            PlannerViewMode.ANUAL -> "Planejamento Anual • ${selectedDate.year}"
+                            PlannerViewMode.MENSAL -> "$monthName de ${selectedDate.year}"
+                            PlannerViewMode.SEMANAL -> "Visão Semanal • $monthName ${selectedDate.year}"
+                            PlannerViewMode.DIARIO -> "${selectedDate.dayOfMonth} de $monthName, ${selectedDate.year}"
                         }
-                        Text(text = subtitleText, fontSize = 13.sp, color = TextMuted)
+                        Text(
+                            text = formattedSubtitle,
+                            fontSize = 13.sp,
+                            color = TextMuted
+                        )
                     }
 
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Surface(
-                            shape = CircleShape,
-                            color = CardWhite,
-                            shadowElevation = 2.dp,
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        IconButton(
+                            onClick = { showSearchDialog = true },
                             modifier = Modifier
                                 .size(38.dp)
                                 .clip(CircleShape)
-                                .clickable { showSearchDialog = true }
+                                .background(CardWhite)
                         ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Search,
-                                    contentDescription = "Buscar no planner",
-                                    tint = RosePrimary,
-                                    modifier = Modifier.size(20.dp)
-                                )
-                            }
+                            Icon(
+                                imageVector = Icons.Rounded.Search,
+                                contentDescription = "Buscar no planner",
+                                tint = RosePrimary,
+                                modifier = Modifier.size(20.dp)
+                            )
                         }
 
-                        Surface(
-                            shape = CircleShape,
-                            color = CardWhite,
-                            shadowElevation = 2.dp,
+                        IconButton(
+                            onClick = { showBackupDialog = true },
                             modifier = Modifier
                                 .size(38.dp)
                                 .clip(CircleShape)
-                                .clickable { showBackupDialog = true }
+                                .background(CardWhite)
                         ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(
-                                    imageVector = if (biometricLockEnabled) Icons.Rounded.VerifiedUser else Icons.Rounded.CloudSync,
-                                    contentDescription = "Backup e Segurança",
-                                    tint = RosePrimary,
-                                    modifier = Modifier.size(20.dp)
-                                )
-                            }
+                            Icon(
+                                imageVector = Icons.Rounded.Shield,
+                                contentDescription = "Privacidade e Backup",
+                                tint = RosePrimary,
+                                modifier = Modifier.size(20.dp)
+                            )
                         }
 
-                        Surface(
-                            shape = RoundedCornerShape(18.dp),
-                            color = RoseLight,
-                            modifier = Modifier.clickable {
-                                selectedDate = LocalDate.now()
-                                currentMonth = YearMonth.now()
-                                selectedYear = LocalDate.now().year
-                            }
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically
+                        if (selectedDate != LocalDate.now()) {
+                            Surface(
+                                shape = RoundedCornerShape(18.dp),
+                                color = RoseLight,
+                                modifier = Modifier.clickable { selectedDate = LocalDate.now() }
                             ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Today,
-                                    contentDescription = null,
-                                    tint = RosePrimary,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                                Spacer(modifier = Modifier.width(5.dp))
                                 Text(
                                     text = "Hoje",
                                     color = RosePrimary,
                                     fontWeight = FontWeight.SemiBold,
-                                    fontSize = 13.sp
+                                    fontSize = 12.sp,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
                                 )
                             }
                         }
                     }
                 }
 
-                Spacer(modifier = Modifier.height(10.dp))
+                Spacer(modifier = Modifier.height(12.dp))
 
                 Surface(
                     shape = RoundedCornerShape(16.dp),
@@ -606,9 +494,7 @@ fun PlannerMainScreen(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(4.dp),
+                        modifier = Modifier.padding(4.dp),
                         horizontalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         PlannerViewMode.entries.forEach { mode ->
@@ -618,14 +504,7 @@ fun PlannerMainScreen(
                                     .weight(1f)
                                     .clip(RoundedCornerShape(12.dp))
                                     .background(if (isSelected) CardWhite else Color.Transparent)
-                                    .clickable {
-                                        if (mode == PlannerViewMode.MENSAL) {
-                                            currentMonth = YearMonth.from(selectedDate)
-                                        } else if (mode == PlannerViewMode.ANUAL) {
-                                            selectedYear = selectedDate.year
-                                        }
-                                        viewMode = mode
-                                    }
+                                    .clickable { viewMode = mode }
                                     .padding(vertical = 8.dp),
                                 contentAlignment = Alignment.Center
                             ) {
@@ -642,8 +521,7 @@ fun PlannerMainScreen(
                                         fontSize = 12.sp,
                                         fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
                                         color = if (isSelected) TextDark else TextMuted,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
+                                        maxLines = 1
                                     )
                                 }
                             }
@@ -658,135 +536,103 @@ fun PlannerMainScreen(
                 .fillMaxSize()
                 .padding(innerPadding)
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 20.dp, vertical = 8.dp)
+                .padding(horizontal = 20.dp)
         ) {
             when (viewMode) {
-                PlannerViewMode.DIARIO -> {
-                    DailyView(
-                        selectedDate = selectedDate,
-                        onSelectDate = {
-                            selectedDate = it
-                            currentMonth = YearMonth.from(it)
-                            selectedYear = it.year
-                        },
-                        selectedSection = selectedSection,
-                        onSelectSection = { selectedSection = it },
-                        storage = storage,
-                        syncVersion = dailySyncVersion,
-                        onDailyDataChanged = { dailySyncVersion++ },
-                        recurringRules = recurringRules,
-                        undatedTasks = undatedTasks,
-                        workTasks = workTasks,
-                        homeRoutines = homeRoutines,
-                        shoppingList = shoppingList,
-                        notesList = notesList,
-                        moodEntries = moodEntries,
-                        medications = medications,
-                        habits = habits,
-                        periodDays = periodDays,
-                        cycleDayLogs = cycleDayLogs,
-                        cycleLength = autoCycleLength,
-                        isCycleLearned = isCycleLearned
-                    )
-                }
+                PlannerViewMode.ANUAL -> AnnualView(
+                    selectedYear = selectedDate.year,
+                    onYearChange = { targetYear ->
+                        selectedDate = selectedDate.withYear(targetYear.coerceIn(1970, 2100))
+                    },
+                    onMonthSelected = { month ->
+                        selectedDate = selectedDate.withMonth(month.value).withDayOfMonth(1)
+                        viewMode = PlannerViewMode.MENSAL
+                    },
+                    storage = storage,
+                    syncVersion = syncVersion,
+                    periodDays = periodSnapshot,
+                    autoCycleLength = autoCycleLength,
+                    isCycleCalculatedFromHistory = isCycleLearned
+                )
 
-                PlannerViewMode.SEMANAL -> {
-                    WeeklyView(
-                        selectedDate = selectedDate,
-                        onSelectDate = {
-                            selectedDate = it
-                            currentMonth = YearMonth.from(it)
-                            selectedYear = it.year
-                        },
-                        onOpenDayInDailyView = { targetDay ->
-                            selectedDate = targetDay
-                            currentMonth = YearMonth.from(targetDay)
-                            selectedYear = targetDay.year
-                            selectedSection = PlannerSection.TAREFAS
-                            viewMode = PlannerViewMode.DIARIO
-                        },
-                        storage = storage,
-                        syncVersion = dailySyncVersion,
-                        onDataChanged = { dailySyncVersion++ },
-                        habits = habits,
-                        medications = medications,
-                        periodDays = periodDays,
-                        cycleLength = autoCycleLength
-                    )
-                }
+                PlannerViewMode.MENSAL -> MonthlyView(
+                    selectedDate = selectedDate,
+                    onSelectDate = { selectedDate = it },
+                    onOpenDayInDailyView = { chosenDate ->
+                        selectedDate = chosenDate
+                        viewMode = PlannerViewMode.DIARIO
+                    },
+                    storage = storage,
+                    syncVersion = syncVersion,
+                    onDailyDataChanged = { syncVersion++ },
+                    habits = habits,
+                    moodEntries = moodEntries,
+                    periodDays = periodSnapshot,
+                    cycleDayLogs = cycleDayLogs,
+                    autoCycleLength = autoCycleLength,
+                    isCycleCalculatedFromHistory = isCycleLearned,
+                    onSetPeriodDay = { targetDate, isMenstruating ->
+                        val iso = targetDate.toString()
+                        if (isMenstruating) {
+                            if (!periodDays.contains(iso)) periodDays.add(iso)
+                        } else {
+                            periodDays.remove(iso)
+                        }
+                        storage.savePeriodDays(periodDays.toSet())
+                    },
+                    onSaveCycleLogs = {
+                        storage.saveCycleDayLogs(cycleDayLogs)
+                    }
+                )
 
-                PlannerViewMode.MENSAL -> {
-                    MonthlyView(
-                        yearMonth = currentMonth,
-                        selectedDate = selectedDate,
-                        onDateSelected = { dayDate: LocalDate ->
-                            selectedDate = dayDate
-                            currentMonth = YearMonth.from(dayDate)
-                            selectedYear = dayDate.year
-                            viewMode = PlannerViewMode.DIARIO
-                        },
-                        onMonthChange = { newYearMonth: YearMonth ->
-                            currentMonth = newYearMonth
-                            selectedYear = newYearMonth.year
-                        },
-                        storage = storage,
-                        syncVersion = dailySyncVersion,
-                        habits = habits,
-                        moodEntries = moodEntries,
-                        periodDays = periodDays,
-                        onSetPeriodDay = { dayDate: LocalDate, isPeriod: Boolean ->
-                            val iso = dayDate.toString()
-                            if (isPeriod) {
-                                if (!periodDays.contains(iso)) periodDays.add(iso)
-                            } else {
-                                periodDays.remove(iso)
-                            }
-                            storage.savePeriodDays(periodDays.toSet())
-                        },
-                        cycleDayLogs = cycleDayLogs,
-                        onSaveCycleDayLog = { dayDate: LocalDate, log: CycleDayLog ->
-                            val iso = dayDate.toString()
-                            if (log.hasAnyDetail()) cycleDayLogs[iso] = log
-                            else cycleDayLogs.remove(iso)
-                            storage.saveCycleDayLogs(cycleDayLogs)
-                        },
-                        autoCycleLength = autoCycleLength,
-                        isCycleCalculatedFromHistory = isCycleLearned
-                    )
-                }
+                PlannerViewMode.SEMANAL -> WeeklyView(
+                    selectedDate = selectedDate,
+                    onSelectDate = { selectedDate = it },
+                    onOpenDayInDailyView = { chosenDate ->
+                        selectedDate = chosenDate
+                        viewMode = PlannerViewMode.DIARIO
+                    },
+                    storage = storage,
+                    syncVersion = syncVersion,
+                    onDataChanged = { syncVersion++ },
+                    habits = habits,
+                    medications = medications,
+                    periodDays = periodSnapshot,
+                    cycleLength = autoCycleLength
+                )
 
-                PlannerViewMode.ANUAL -> {
-                    AnnualView(
-                        selectedYear = selectedYear,
-                        onYearChange = { newYear: Int ->
-                            selectedYear = newYear
-                        },
-                        onMonthSelected = { monthEnum: Month ->
-                            currentMonth = YearMonth.of(selectedYear, monthEnum)
-                            viewMode = PlannerViewMode.MENSAL
-                        },
-                        storage = storage,
-                        syncVersion = dailySyncVersion,
-                        periodDays = periodDays,
-                        autoCycleLength = autoCycleLength,
-                        isCycleCalculatedFromHistory = isCycleLearned
-                    )
-                }
+                PlannerViewMode.DIARIO -> DailyView(
+                    selectedDate = selectedDate,
+                    onSelectDate = { selectedDate = it },
+                    selectedSection = selectedSection,
+                    onSelectSection = { selectedSection = it },
+                    storage = storage,
+                    syncVersion = syncVersion,
+                    onDailyDataChanged = { syncVersion++ },
+                    recurringRules = recurringRules,
+                    undatedTasks = undatedTasks,
+                    workTasks = workTasks,
+                    homeRoutines = homeRoutines,
+                    shoppingList = shoppingList,
+                    notesList = notesList,
+                    moodEntries = moodEntries,
+                    medications = medications,
+                    habits = habits,
+                    periodDays = periodDays,
+                    cycleDayLogs = cycleDayLogs,
+                    cycleLength = autoCycleLength,
+                    isCycleLearned = isCycleLearned
+                )
             }
-
-            Spacer(modifier = Modifier.height(32.dp))
+            Spacer(modifier = Modifier.height(36.dp))
         }
     }
 
-    // ==================== DIÁLOGO DE BUSCA GLOBAL (ASSÍNCRONA) ====================
     if (showSearchDialog) {
-        var searchResults by remember { mutableStateOf<List<GlobalSearchResult>>(emptyList()) }
-
-        LaunchedEffect(
+        val results = remember(
             searchQuery,
             selectedDate,
-            reloadTrigger,
-            dailySyncVersion,
+            syncVersion,
             undatedTasks.size,
             workTasks.size,
             homeRoutines.size,
@@ -796,115 +642,91 @@ fun PlannerMainScreen(
             medications.size,
             habits.size
         ) {
-            val undatedSnap = undatedTasks.toList()
-            val workSnap = workTasks.toList()
-            val homeSnap = homeRoutines.toList()
-            val shopSnap = shoppingList.toList()
-            val notesSnap = notesList.toList()
-            val moodSnap = moodEntries.toList()
-            val medSnap = medications.toList()
-            val habitSnap = habits.toList()
-
-            searchResults = withContext(Dispatchers.Default) {
-                storage.searchAll(
-                    query = searchQuery,
-                    selectedDate = selectedDate,
-                    undatedTasks = undatedSnap,
-                    workTasks = workSnap,
-                    homeRoutines = homeSnap,
-                    shoppingList = shopSnap,
-                    notesList = notesSnap,
-                    moodEntries = moodSnap,
-                    medications = medSnap,
-                    habits = habitSnap
-                )
-            }
+            storage.searchAll(
+                query = searchQuery,
+                selectedDate = selectedDate,
+                undatedTasks = undatedTasks,
+                workTasks = workTasks,
+                homeRoutines = homeRoutines,
+                shoppingList = shoppingList,
+                notesList = notesList,
+                moodEntries = moodEntries,
+                medications = medications,
+                habits = habits
+            )
         }
 
         AlertDialog(
             onDismissRequest = { showSearchDialog = false },
             containerColor = CardWhite,
             title = {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Rounded.Search, contentDescription = null, tint = RosePrimary)
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text("Buscar no Planner", fontWeight = FontWeight.Bold, color = TextDark)
-                }
+                Text("Busca Global", fontWeight = FontWeight.Bold, color = TextDark)
             },
             text = {
-                Column(modifier = Modifier.fillMaxWidth()) {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     OutlinedTextField(
                         value = searchQuery,
                         onValueChange = { searchQuery = it },
-                        placeholder = { Text("Tarefas, subtarefas, hábitos, diário, notas...") },
+                        placeholder = { Text("Buscar tarefas, diário, notas, hábitos...", fontSize = 13.sp) },
                         singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(14.dp)
+                        leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null, tint = RosePrimary) },
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth()
                     )
-                    Spacer(modifier = Modifier.height(10.dp))
 
                     if (searchQuery.trim().length < 2) {
                         Text(
-                            "Digite pelo menos 2 letras para pesquisar em todas as seções.",
+                            text = "Digite pelo menos 2 letras para pesquisar em todo o planner.",
                             fontSize = 12.sp,
                             color = TextMuted
                         )
-                    } else if (searchResults.isEmpty()) {
+                    } else if (results.isEmpty()) {
                         Text(
-                            "Nenhum resultado encontrado para \"$searchQuery\".",
+                            text = "Nenhum resultado encontrado.",
                             fontSize = 13.sp,
                             color = TextMuted
                         )
                     } else {
-                        LazyColumn(
+                        Column(
                             modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(max = 320.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                                .heightIn(max = 320.dp)
+                                .verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            items(searchResults) { res ->
+                            results.forEach { hit ->
                                 Surface(
                                     shape = RoundedCornerShape(12.dp),
                                     color = BgCream,
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .clickable {
-                                            if (res.targetDate != null) {
-                                                selectedDate = res.targetDate
-                                                currentMonth = YearMonth.from(res.targetDate)
-                                                selectedYear = res.targetDate.year
-                                            }
-                                            if (res.targetSection != null) selectedSection = res.targetSection
+                                            hit.targetDate?.let { selectedDate = it }
+                                            hit.targetSection?.let { selectedSection = it }
                                             viewMode = PlannerViewMode.DIARIO
                                             showSearchDialog = false
                                         }
                                 ) {
                                     Column(modifier = Modifier.padding(10.dp)) {
-                                        Surface(
-                                            shape = RoundedCornerShape(6.dp),
-                                            color = res.badgeColor.copy(alpha = 0.16f)
-                                        ) {
-                                            Text(
-                                                res.categoryLabel,
-                                                fontSize = 10.sp,
-                                                fontWeight = FontWeight.Bold,
-                                                color = res.badgeColor,
-                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                                            )
-                                        }
-                                        Spacer(modifier = Modifier.height(4.dp))
                                         Text(
-                                            res.title,
+                                            text = hit.categoryLabel,
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = hit.badgeColor
+                                        )
+                                        Text(
+                                            text = hit.title,
                                             fontSize = 13.sp,
                                             fontWeight = FontWeight.SemiBold,
-                                            color = TextDark
+                                            color = TextDark,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
                                         )
-                                        if (res.subtitle.isNotBlank()) {
+                                        if (hit.subtitle.isNotBlank()) {
                                             Text(
-                                                res.subtitle,
-                                                fontSize = 12.sp,
+                                                text = hit.subtitle,
+                                                fontSize = 11.sp,
                                                 color = TextMuted,
-                                                maxLines = 2,
+                                                maxLines = 1,
                                                 overflow = TextOverflow.Ellipsis
                                             )
                                         }
@@ -917,102 +739,98 @@ fun PlannerMainScreen(
             },
             confirmButton = {
                 TextButton(onClick = { showSearchDialog = false }) {
-                    Text("Fechar", color = RosePrimary, fontWeight = FontWeight.Bold)
+                    Text("Fechar", color = RosePrimary)
                 }
             }
         )
     }
 
-    // ==================== DIÁLOGO DE BACKUP, PRIVACIDADE & NOTIFICAÇÕES ====================
     if (showBackupDialog) {
-        val exactAlarmAllowed = remember { ReminderScheduler.canScheduleExactAlarms(context) }
+        val currentMonthYm = YearMonth.from(selectedDate)
+        val canUseBio = remember { BiometricLockHelper.canAuthenticate(context) }
+
         AlertDialog(
             onDismissRequest = { showBackupDialog = false },
             containerColor = CardWhite,
             title = {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Rounded.Security, contentDescription = null, tint = RosePrimary)
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text("Backup & Privacidade", fontWeight = FontWeight.Bold, color = TextDark)
-                }
+                Text("Privacidade, PDF & Backup", fontWeight = FontWeight.Bold, color = TextDark)
             },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Surface(
                         shape = RoundedCornerShape(14.dp),
                         color = BgCream,
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(12.dp),
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Icon(Icons.Rounded.Fingerprint, contentDescription = null, tint = RosePrimary)
-                            Spacer(modifier = Modifier.width(10.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
                             Column(modifier = Modifier.weight(1f)) {
+                                Text("Bloqueio por Biometria", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = TextDark)
                                 Text(
-                                    "Bloqueio por Biometria / Senha",
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = TextDark
-                                )
-                                Text(
-                                    "Protege diário, fotos e ciclo menstrual ao abrir o app",
+                                    text = if (canUseBio) "Exige digital/senha ao abrir" else "Indisponível neste aparelho",
                                     fontSize = 11.sp,
                                     color = TextMuted
                                 )
                             }
                             Switch(
-                                checked = biometricLockEnabled,
-                                onCheckedChange = { onToggleBiometricLock(it) },
+                                checked = biometricEnabled,
+                                enabled = canUseBio,
+                                onCheckedChange = { enabled ->
+                                    if (enabled) {
+                                        BiometricLockHelper.authenticate(
+                                            activity = activity,
+                                            title = "Ativar Bloqueio Biométrico",
+                                            subtitle = "Confirme sua identidade para proteger o planner",
+                                            onSuccess = {
+                                                biometricEnabled = true
+                                                storage.setBiometricLockEnabled(true)
+                                                Toast.makeText(context, "Bloqueio ativado!", Toast.LENGTH_SHORT).show()
+                                            },
+                                            onError = { err ->
+                                                Toast.makeText(context, err, Toast.LENGTH_SHORT).show()
+                                            }
+                                        )
+                                    } else {
+                                        biometricEnabled = false
+                                        storage.setBiometricLockEnabled(false)
+                                    }
+                                },
                                 colors = SwitchDefaults.colors(checkedTrackColor = RosePrimary)
                             )
                         }
                     }
 
-                    if (!exactAlarmAllowed && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                        Surface(
-                            shape = RoundedCornerShape(14.dp),
-                            color = TodaySoftBg,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { ReminderScheduler.openExactAlarmSettings(context) }
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(12.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Icon(Icons.Rounded.Alarm, contentDescription = null, tint = TodayAmber)
-                                Spacer(modifier = Modifier.width(10.dp))
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        "Ativar Alarmes Exatos",
-                                        fontSize = 13.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = TextDark
-                                    )
-                                    Text(
-                                        "Toque para permitir que medicações toquem no minuto exato.",
-                                        fontSize = 11.sp,
-                                        color = TextMuted
-                                    )
-                                }
-                            }
-                        }
+                    OutlinedButton(
+                        onClick = {
+                            showBackupDialog = false
+                            PlannerPdfExporter.exportAndShareMonthlyReport(
+                                context = context,
+                                yearMonth = currentMonthYm,
+                                storage = storage,
+                                habits = habits,
+                                moodEntries = moodEntries,
+                                periodDays = periodSnapshot,
+                                cycleDayLogs = cycleDayLogs,
+                                autoCycleLength = autoCycleLength
+                            )
+                        },
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(1.dp, RosePrimary),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Rounded.PictureAsPdf, contentDescription = null, tint = RosePrimary)
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Exportar Resumo do Mês em PDF", color = RosePrimary, fontWeight = FontWeight.SemiBold)
                     }
-
-                    Text(
-                        "Exporte um arquivo completo (com tarefas, hábitos, ciclo, textos e fotos do diário) ou restaure um backup anterior.",
-                        fontSize = 12.sp,
-                        color = TextMuted
-                    )
 
                     Button(
                         onClick = {
-                            val stamp = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd_HHmm"))
-                            exportBackupLauncher.launch("MeuPlanner_Backup_$stamp.json")
+                            val fileName = "MeuPlanner_Backup_${LocalDate.now().format(DateTimeFormatter.BASIC_ISO_DATE)}.json"
+                            exportBackupLauncher.launch(fileName)
                         },
                         colors = ButtonDefaults.buttonColors(containerColor = RosePrimary),
                         shape = RoundedCornerShape(14.dp),
@@ -1020,7 +838,7 @@ fun PlannerMainScreen(
                     ) {
                         Icon(Icons.Rounded.UploadFile, contentDescription = null)
                         Spacer(modifier = Modifier.width(8.dp))
-                        Text("Exportar Backup Completo (.json)", fontWeight = FontWeight.SemiBold)
+                        Text("Exportar Backup (.json + Fotos)")
                     }
 
                     OutlinedButton(
@@ -1030,15 +848,15 @@ fun PlannerMainScreen(
                         shape = RoundedCornerShape(14.dp),
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Icon(Icons.Rounded.Download, contentDescription = null, tint = RosePrimary)
+                        Icon(Icons.Rounded.Download, contentDescription = null, tint = TextDark)
                         Spacer(modifier = Modifier.width(8.dp))
-                        Text("Importar / Restaurar Backup", color = RosePrimary, fontWeight = FontWeight.SemiBold)
+                        Text("Restaurar de um Arquivo", color = TextDark)
                     }
                 }
             },
             confirmButton = {
                 TextButton(onClick = { showBackupDialog = false }) {
-                    Text("Fechar", color = TextMuted)
+                    Text("Fechar", color = RosePrimary)
                 }
             }
         )
