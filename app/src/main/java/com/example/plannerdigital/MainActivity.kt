@@ -640,8 +640,10 @@ fun PlannerMainScreen(
 
                 PlannerViewMode.MENSAL -> {
                     MonthlyView(
-                        yearMonth = currentMonth,
-                        onMonthChange = { currentMonth = it },
+                        displayedMonth = currentMonth.atDay(1),
+                        onMonthChange = { newMonthDate ->
+                            currentMonth = YearMonth.from(newMonthDate)
+                        },
                         selectedDate = selectedDate,
                         onDateSelected = { dayDate ->
                             selectedDate = dayDate
@@ -651,7 +653,8 @@ fun PlannerMainScreen(
                         habits = habits,
                         moodEntries = moodEntries,
                         periodDays = periodDays,
-                        onSetPeriodDay = { iso, isPeriod ->
+                        onSetPeriodDay = { dayDate, isPeriod ->
+                            val iso = dayDate.toString()
                             if (isPeriod) {
                                 if (!periodDays.contains(iso)) periodDays.add(iso)
                             } else {
@@ -660,7 +663,8 @@ fun PlannerMainScreen(
                             storage.savePeriodDays(periodDays.toSet())
                         },
                         cycleDayLogs = cycleDayLogs,
-                        onSaveCycleDayLog = { iso, log ->
+                        onSaveCycleDayLog = { dayDate, log ->
+                            val iso = dayDate.toString()
                             if (log.hasAnyDetail()) cycleDayLogs[iso] = log
                             else cycleDayLogs.remove(iso)
                             storage.saveCycleDayLogs(cycleDayLogs)
@@ -672,11 +676,11 @@ fun PlannerMainScreen(
 
                 PlannerViewMode.ANUAL -> {
                     AnnualView(
-                        year = selectedYear,
+                        displayedYear = selectedYear,
                         onYearChange = { selectedYear = it },
                         selectedDate = selectedDate,
-                        onMonthSelected = { ym ->
-                            currentMonth = ym
+                        onMonthSelected = { monthEnum ->
+                            currentMonth = YearMonth.of(selectedYear, monthEnum)
                             viewMode = PlannerViewMode.MENSAL
                         },
                         storage = storage,
