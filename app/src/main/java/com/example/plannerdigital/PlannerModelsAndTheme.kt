@@ -145,11 +145,18 @@ enum class HabitConsistencyMode(val label: String) {
     MENSAL("Mensal")
 }
 
+enum class ListSortOption(val label: String) {
+    DEFAULT("Padrão"),
+    TIME("Horário"),
+    PRIORITY("Prioridade")
+}
+
 data class RecurringTaskRule(
     val id: Long = System.nanoTime(),
     val text: String,
     val recurrence: TaskRecurrence,
-    val startDateIso: String
+    val startDateIso: String,
+    val isPaused: Boolean = false
 )
 
 data class CheckItem(
@@ -158,7 +165,13 @@ data class CheckItem(
     val isDone: Boolean = false,
     val tag: String = "",
     val reminderTime: String = "",
-    val recurrenceCode: String = ""
+    val recurrenceCode: String = "",
+    val priority: Int = 0 // 0 = Normal, 1 = Média, 2 = Alta
+)
+
+data class PastPendingTask(
+    val sourceDate: LocalDate,
+    val item: CheckItem
 )
 
 data class MedicationReminderItem(
