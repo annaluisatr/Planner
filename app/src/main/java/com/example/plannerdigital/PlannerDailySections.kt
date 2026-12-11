@@ -1,7 +1,12 @@
 package com.example.plannerdigital
 
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
@@ -9,6 +14,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
@@ -19,16 +25,19 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import java.time.DayOfWeek
 import java.time.LocalDate
-import java.time.LocalTime
 import java.time.YearMonth
 import java.time.format.DateTimeFormatter
 import java.time.format.TextStyle
@@ -801,7 +810,6 @@ fun TasksSectionCard(
                 }
             }
 
-            // Barra de Ordenação & Filtro
             if (dailyTasks.isNotEmpty()) {
                 Spacer(modifier = Modifier.height(8.dp))
                 Row(
@@ -865,7 +873,7 @@ fun TasksSectionCard(
                 )
             } else {
                 val canReorder = sortOption == ListSortOption.DEFAULT
-                displayedDailyTasks.forEachIndexed { idx, item ->
+                displayedDailyTasks.forEach { item ->
                     val realIndex = dailyTasks.indexOfFirst { it.id == item.id }
                     CheckItemRow(
                         item = item,
@@ -960,7 +968,6 @@ fun TasksSectionCard(
         }
     }
 
-    // Modal de Edição de Tarefa
     editingContext?.let { (isUndatedItem, targetItem) ->
         EditTaskDialog(
             item = targetItem,
@@ -1870,7 +1877,353 @@ fun HabitTrackerCard(
     }
 }
 
-// ==================== 4. NOTAS POR CATEGORIA ====================
+// ==================== 4. DIÁRIO & SENTIMENTOS (COM FOTOS E FORMATAÇÃO) ====================
+@Composable
+fun MoodJournalCard(
+    selectedDate: LocalDate,
+    entries: SnapshotStateList<MoodEntry>,
+    onSave: () -> Unit
+) {
+    val context = LocalContext.current
+    val moods = listOf(
+        "🌸" to "Grata",
+        "😊" to "Feliz",
+        "😌" to "Calma",
+        "🥰" to "Amada",
+        "😴" to "Cansada",
+        "😔" to "Triste",
+        "😤" to "Estressada"
+    )
+    val cardColors = listOf(
+        0xFFFFFFFF.toInt(),
+        0xFFFFF5F7.toInt(),
+        0xFFF3F8F4.toInt(),
+        0xFFF5F3FF.toInt(),
+        0xFFFFFBEB.toInt()
+    )
+
+    var selectedMood by remember { mutableStateOf(moods.first()) }
+    var title by remember { mutableStateOf("") }
+    var noteField by remember { mutableStateOf(TextFieldValue("")) }
+    var spans by remember { mutableStateOf<List<RichSpanData>>(emptyList()) }
+    var selectedCardBg by remember { mutableIntStateOf(cardColors.first()) }
+    val attachedPhotos = remember { mutableStateListOf<String>() }
+
+    val photoPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetContent()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            val savedName = DiaryPhotoStorage.copyAndCompressUriToInternal(context, uri)
+            if (savedName != null) {
+                attachedPhotos.add(savedName)
+            }
+        }
+    }
+
+    fun applyStyleToSelection(
+        toggleBold: Boolean = false,
+        toggleItalic: Boolean = false,
+        toggleUnderline: Boolean = false,
+        highlightArgb: Int? = null
+    ) {
+        val sel = noteField.selection
+        val start = minOf(sel.start, sel.end)
+        val end = maxOf(sel.start, sel.end)
+        if (start < end) {
+            spans = spans + RichSpanData(
+                start = start,
+                end = end,
+                bold = toggleBold,
+                italic = toggleItalic,
+                underline = toggleUnderline,
+                highlightColorArgb = highlightArgb
+            )
+        }
+    }
+
+    Card(
+        shape = RoundedCornerShape(24.dp),
+        colors = CardDefaults.cardColors(containerColor = CardWhite),
+        elevation = CardDefaults.cardElevation(defaultElevation = 2.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(modifier = Modifier.padding(18.dp)) {
+            Text("Como você está se sentindo?", fontWeight = FontWeight.Bold, fontSize = 14.sp, color = TextDark)
+            Spacer(modifier = Modifier.height(8.dp))
+
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                moods.forEach { mood ->
+                    val isSel = selectedMood == mood
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = if (isSel) MoodLilac.copy(alpha = 0.16f) else BgCream,
+                        border = if (isSel) BorderStroke(1.2.dp, MoodLilac) else null,
+                        modifier = Modifier.clickable { selectedMood = mood }
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            Text(mood.first, fontSize = 20.sp)
+                            Text(
+                                mood.second,
+                                fontSize = 11.sp,
+                                fontWeight = if (isSel) FontWeight.Bold else FontWeight.Normal,
+                                color = if (isSel) MoodLilac else TextDark
+                            )
+                        }
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            OutlinedTextField(
+                value = title,
+                onValueChange = { title = it },
+                placeholder = { Text("Título da página (opcional)...", fontSize = 13.sp) },
+                singleLine = true,
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier.fillMaxWidth()
+            )
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            // Barra de formatação + foto + cor do papel
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                IconButton(
+                    onClick = { applyStyleToSelection(toggleBold = true) },
+                    modifier = Modifier.size(32.dp).clip(RoundedCornerShape(8.dp)).background(BgCream)
+                ) {
+                    Icon(Icons.Rounded.FormatBold, contentDescription = "Negrito", tint = TextDark, modifier = Modifier.size(18.dp))
+                }
+                IconButton(
+                    onClick = { applyStyleToSelection(toggleItalic = true) },
+                    modifier = Modifier.size(32.dp).clip(RoundedCornerShape(8.dp)).background(BgCream)
+                ) {
+                    Icon(Icons.Rounded.FormatItalic, contentDescription = "Itálico", tint = TextDark, modifier = Modifier.size(18.dp))
+                }
+                IconButton(
+                    onClick = { applyStyleToSelection(toggleUnderline = true) },
+                    modifier = Modifier.size(32.dp).clip(RoundedCornerShape(8.dp)).background(BgCream)
+                ) {
+                    Icon(Icons.Rounded.FormatUnderlined, contentDescription = "Sublinhado", tint = TextDark, modifier = Modifier.size(18.dp))
+                }
+                IconButton(
+                    onClick = { applyStyleToSelection(highlightArgb = 0xFFFEF08A.toInt()) },
+                    modifier = Modifier.size(32.dp).clip(RoundedCornerShape(8.dp)).background(Color(0xFFFEF08A))
+                ) {
+                    Icon(Icons.Rounded.BorderColor, contentDescription = "Marca-texto", tint = TextDark, modifier = Modifier.size(16.dp))
+                }
+                IconButton(
+                    onClick = { photoPickerLauncher.launch("image/*") },
+                    modifier = Modifier.size(32.dp).clip(RoundedCornerShape(8.dp)).background(RoseLight)
+                ) {
+                    Icon(Icons.Rounded.AddPhotoAlternate, contentDescription = "Adicionar foto", tint = RosePrimary, modifier = Modifier.size(18.dp))
+                }
+
+                Spacer(modifier = Modifier.width(4.dp))
+                cardColors.forEach { argb ->
+                    Box(
+                        modifier = Modifier
+                            .size(22.dp)
+                            .clip(CircleShape)
+                            .background(Color(argb))
+                            .border(
+                                width = if (selectedCardBg == argb) 2.dp else 1.dp,
+                                color = if (selectedCardBg == argb) MoodLilac else SandBeige,
+                                shape = CircleShape
+                            )
+                            .clickable { selectedCardBg = argb }
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(6.dp))
+
+            OutlinedTextField(
+                value = noteField,
+                onValueChange = { updated ->
+                    spans = adjustSpansForTextEdit(noteField.text, updated.text, spans)
+                    noteField = updated
+                },
+                placeholder = { Text("Escreva sobre o seu dia (selecione palavras para formatar)...", fontSize = 13.sp) },
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(110.dp)
+            )
+
+            if (attachedPhotos.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    attachedPhotos.forEach { fileName ->
+                        val bmp = remember(fileName) { DiaryPhotoStorage.loadBitmap(context, fileName) }
+                        if (bmp != null) {
+                            Box(modifier = Modifier.size(72.dp)) {
+                                Image(
+                                    bitmap = bmp.asImageBitmap(),
+                                    contentDescription = null,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .clip(RoundedCornerShape(12.dp))
+                                )
+                                IconButton(
+                                    onClick = {
+                                        DiaryPhotoStorage.deletePhotoFile(context, fileName)
+                                        attachedPhotos.remove(fileName)
+                                    },
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .size(20.dp)
+                                        .background(Color.Black.copy(alpha = 0.55f), CircleShape)
+                                ) {
+                                    Icon(Icons.Rounded.Close, contentDescription = null, tint = Color.White, modifier = Modifier.size(12.dp))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            Button(
+                onClick = {
+                    if (noteField.text.isNotBlank() || title.isNotBlank() || attachedPhotos.isNotEmpty()) {
+                        val displayStr = if (selectedDate == LocalDate.now()) {
+                            "Hoje"
+                        } else {
+                            selectedDate.format(DateTimeFormatter.ofPattern("dd/MM/yyyy"))
+                        }
+                        entries.add(
+                            0,
+                            MoodEntry(
+                                isoDate = selectedDate.toString(),
+                                displayDate = displayStr,
+                                moodEmoji = selectedMood.first,
+                                moodLabel = selectedMood.second,
+                                title = title.trim(),
+                                note = noteField.text.trim(),
+                                spans = spans,
+                                photoPaths = attachedPhotos.toList(),
+                                cardBgArgb = selectedCardBg
+                            )
+                        )
+                        onSave()
+                        title = ""
+                        noteField = TextFieldValue("")
+                        spans = emptyList()
+                        attachedPhotos.clear()
+                    }
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = MoodLilac),
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Icon(Icons.Rounded.BookmarkAdd, contentDescription = null)
+                Spacer(modifier = Modifier.width(6.dp))
+                Text("Salvar no Diário", fontWeight = FontWeight.SemiBold)
+            }
+
+            HorizontalDivider(modifier = Modifier.padding(vertical = 14.dp), color = SandBeige)
+            Text("Páginas Salvas (${entries.size})", fontWeight = FontWeight.Bold, fontSize = 14.sp, color = TextDark)
+            Spacer(modifier = Modifier.height(8.dp))
+
+            entries.forEach { entry ->
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = Color(entry.cardBgArgb),
+                    border = BorderStroke(1.dp, SandBeige),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 5.dp)
+                ) {
+                    Column(modifier = Modifier.padding(14.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(entry.moodEmoji, fontSize = 20.sp)
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Column {
+                                    Text(
+                                        text = entry.title.ifBlank { entry.moodLabel },
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 14.sp,
+                                        color = TextDark
+                                    )
+                                    Text(
+                                        text = "${entry.displayDate} • ${entry.moodLabel}",
+                                        fontSize = 11.sp,
+                                        color = TextMuted
+                                    )
+                                }
+                            }
+                            IconButton(
+                                onClick = {
+                                    entry.photoPaths.forEach { DiaryPhotoStorage.deletePhotoFile(context, it) }
+                                    entries.remove(entry)
+                                    onSave()
+                                },
+                                modifier = Modifier.size(24.dp)
+                            ) {
+                                Icon(Icons.Rounded.DeleteOutline, contentDescription = "Excluir", tint = TextMuted, modifier = Modifier.size(16.dp))
+                            }
+                        }
+
+                        if (entry.note.isNotBlank()) {
+                            Spacer(modifier = Modifier.height(8.dp))
+                            val styledText = remember(entry.note, entry.spans) {
+                                buildRichAnnotatedString(entry.note, entry.spans)
+                            }
+                            Text(text = styledText, fontSize = 13.sp, color = TextDark)
+                        }
+
+                        if (entry.photoPaths.isNotEmpty()) {
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Row(
+                                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                entry.photoPaths.forEach { fileName ->
+                                    val bmp = remember(fileName) { DiaryPhotoStorage.loadBitmap(context, fileName) }
+                                    if (bmp != null) {
+                                        Image(
+                                            bitmap = bmp.asImageBitmap(),
+                                            contentDescription = null,
+                                            contentScale = ContentScale.Crop,
+                                            modifier = Modifier
+                                                .size(96.dp)
+                                                .clip(RoundedCornerShape(12.dp))
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ==================== 5. NOTAS POR CATEGORIA ====================
 @Composable
 fun NotesSectionCard(notes: SnapshotStateList<NoteItem>, onSave: () -> Unit) {
     var title by remember { mutableStateOf("") }
@@ -2010,7 +2363,7 @@ fun NotesSectionCard(notes: SnapshotStateList<NoteItem>, onSave: () -> Unit) {
     }
 }
 
-// ==================== 5. MEDICAÇÕES & LEMBRETES COM REPETIÇÃO PERSONALIZADA ====================
+// ==================== 6. MEDICAÇÕES & LEMBRETES COM REPETIÇÃO PERSONALIZADA ====================
 @Composable
 fun MedicationsSectionCard(
     selectedDate: LocalDate,
@@ -2024,7 +2377,6 @@ fun MedicationsSectionCard(
     var minute by remember { mutableIntStateOf(0) }
     var showTimeWheel by remember { mutableStateOf(false) }
 
-    // Configurações de frequência na criação
     var scheduleType by remember { mutableStateOf(MedicationScheduleType.DAILY) }
     val selectedWeekDays = remember { mutableStateListOf(1, 2, 3, 4, 5, 6, 7) }
     var intervalHours by remember { mutableIntStateOf(8) }
@@ -2216,7 +2568,6 @@ fun MedicationsSectionCard(
                 Text("Salvar & Ativar Alarme", fontWeight = FontWeight.SemiBold)
             }
 
-            // Checklist das medicações previstas para o dia selecionado
             if (dueForSelectedDate.isNotEmpty()) {
                 HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp), color = SandBeige)
                 Text(
@@ -2351,7 +2702,6 @@ fun MedicationsSectionCard(
         }
     }
 
-    // Modal de Edição de Medicação
     editingMed?.let { targetMed ->
         var editName by remember { mutableStateOf(targetMed.name) }
         var editDose by remember { mutableStateOf(targetMed.dosageOrNote) }
@@ -2652,7 +3002,6 @@ fun CheckItemRow(
                 }
             }
 
-            // Setas ↑ / ↓ para reordenar manualmente
             if (canMoveUp && onMoveUp != null) {
                 IconButton(onClick = onMoveUp, modifier = Modifier.size(26.dp)) {
                     Icon(Icons.Rounded.KeyboardArrowUp, contentDescription = "Subir", tint = TextMuted, modifier = Modifier.size(18.dp))
@@ -2664,7 +3013,6 @@ fun CheckItemRow(
                 }
             }
 
-            // Botão para abrir/adicionar subtarefas
             if (onUpdateSubtasks != null) {
                 IconButton(onClick = { expanded = !expanded }, modifier = Modifier.size(28.dp)) {
                     Icon(
@@ -2686,7 +3034,6 @@ fun CheckItemRow(
             }
         }
 
-        // Área expansível de subtarefas
         if (expanded && onUpdateSubtasks != null) {
             Column(
                 modifier = Modifier
@@ -2738,7 +3085,6 @@ fun CheckItemRow(
                     }
                 }
 
-                // Campo rápido para adicionar nova subtarefa
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically
