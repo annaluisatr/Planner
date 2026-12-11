@@ -192,14 +192,14 @@ fun WeeklyView(
             val isToday = day == today
             val isSelected = day == selectedDate
             val isPeriod = periodDays.contains(iso)
-            val cycleDay = remember(day, periodDays, cycleLength) {
+            val cycleDay = remember(day, periodDays.toList(), cycleLength) {
                 calculateCycleDayForDate(day, periodDays, cycleLength)
             }
 
             val dayTasks = remember(day, syncVersion) {
                 storage.previewTasksForDate(day)
             }
-            val scheduledMeds = remember(day, medications) {
+            val scheduledMeds = remember(day, medications.toList()) {
                 medications.filter { it.isActive && isMedicationScheduledForDate(it, day) }
             }
             val habitsDoneCount = habits.count { it.completedDates.contains(iso) }
