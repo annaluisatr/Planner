@@ -43,8 +43,8 @@ fun WeeklyView(
     cycleLength: Int
 ) {
     val context = LocalContext.current
-    val localePt = Locale("pt", "BR")
-    val today = LocalDate.now()
+    val localePt = remember { Locale("pt", "BR") }
+    val today = remember(selectedDate) { LocalDate.now() }
 
     val weekStart = remember(selectedDate) {
         selectedDate.with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY))
@@ -57,10 +57,10 @@ fun WeeklyView(
     var movingTask by remember { mutableStateOf<Pair<LocalDate, CheckItem>?>(null) }
 
     val totalWeekTasks = remember(weekStart, syncVersion) {
-        weekDays.sumOf { d -> storage.getTasksForDateWithRecurrence(d, emptyList()).size }
+        weekDays.sumOf { d -> storage.previewTasksForDate(d).size }
     }
     val doneWeekTasks = remember(weekStart, syncVersion) {
-        weekDays.sumOf { d -> storage.getTasksForDateWithRecurrence(d, emptyList()).count { it.isDone } }
+        weekDays.sumOf { d -> storage.previewTasksForDate(d).count { it.isDone } }
     }
 
     Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
@@ -127,7 +127,7 @@ fun WeeklyView(
                         val isToday = day == today
                         val isPeriod = periodDays.contains(day.toString())
                         val dayTasks = remember(day, syncVersion) {
-                            storage.getTasksForDateWithRecurrence(day, emptyList())
+                            storage.previewTasksForDate(day)
                         }
                         val dayShort = day.dayOfWeek.getDisplayName(TextStyle.SHORT, localePt)
                             .replace(".", "")
@@ -197,7 +197,7 @@ fun WeeklyView(
             }
 
             val dayTasks = remember(day, syncVersion) {
-                storage.getTasksForDateWithRecurrence(day, emptyList())
+                storage.previewTasksForDate(day)
             }
             val scheduledMeds = remember(day, medications) {
                 medications.filter { it.isActive && isMedicationScheduledForDate(it, day) }
