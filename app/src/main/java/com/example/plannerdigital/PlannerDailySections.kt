@@ -1,6 +1,7 @@
 package com.example.plannerdigital
 
 import android.net.Uri
+import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
@@ -76,12 +77,12 @@ fun DailyView(
     cycleLength: Int,
     isCycleLearned: Boolean
 ) {
-    val localePt = Locale("pt", "BR")
-    val today = LocalDate.now()
+    val localePt = remember { Locale("pt", "BR") }
+    val today = remember(selectedDate) { LocalDate.now() }
 
     val dateKey = "daily_tasks_$selectedDate"
-    val defaultTasksForToday = remember(selectedDate) {
-        if (selectedDate == LocalDate.now()) {
+    val defaultTasksForToday = remember(selectedDate, today) {
+        if (selectedDate == today) {
             listOf(
                 CheckItem(text = "Tomar café da manhã com calma", isDone = true),
                 CheckItem(text = "Revisar prioridades do dia", priority = 2),
@@ -94,7 +95,15 @@ fun DailyView(
 
     val dailyTasks = remember(selectedDate, syncVersion) {
         mutableStateListOf<CheckItem>().apply {
-            addAll(storage.getTasksForDateWithRecurrence(selectedDate, defaultTasksForToday))
+            addAll(storage.previewTasksForDate(selectedDate, defaultTasksForToday))
+        }
+    }
+
+    LaunchedEffect(selectedDate, syncVersion) {
+        val persisted = storage.getTasksForDateWithRecurrence(selectedDate, defaultTasksForToday)
+        if (persisted != dailyTasks.toList()) {
+            dailyTasks.clear()
+            dailyTasks.addAll(persisted)
         }
     }
 
@@ -926,6 +935,17 @@ fun TasksSectionCard(
                             ReminderScheduler.cancelReminder(context, item.id)
                             dailyTasks.removeAll { it.id == item.id }
                             onSaveDaily()
+                            val ruleId = item.recurringRuleId
+                            if (ruleId != null) {
+                                val rIdx = recurringRules.indexOfFirst { it.id == ruleId }
+                                val iso = selectedDate.toString()
+                                if (rIdx >= 0 && !recurringRules[rIdx].excludedDatesIso.contains(iso)) {
+                                    recurringRules[rIdx] = recurringRules[rIdx].copy(
+                                        excludedDatesIso = recurringRules[rIdx].excludedDatesIso + iso
+                                    )
+                                    onSaveRecurringRules()
+                                }
+                            }
                         }
                     )
                 }
@@ -1470,8 +1490,8 @@ fun HabitTrackerCard(
     onSavePeriod: () -> Unit,
     onSaveCycleLogs: () -> Unit
 ) {
-    val localePt = Locale("pt", "BR")
-    val today = LocalDate.now()
+    val localePt = remember { Locale("pt", "BR") }
+    val today = remember(selectedDate) { LocalDate.now() }
     val selectedIso = selectedDate.toString()
 
     var newHabit by remember { mutableStateOf("") }
@@ -1950,7 +1970,7 @@ fun HabitTrackerCard(
     }
 }
 
-// ==================== 4. DIÁRIO & SENTIMENTOS (COM FOTOS, FORMATAÇÃO E EDIÇÃO) ====================
+// ==================== 4. DIÁRIO & SENTIMENTOS (COM FOTOS, FORMATAÇÃO E EDIÇÃO RICA) ====================
 @Composable
 fun MoodJournalCard(
     selectedDate: LocalDate,
@@ -2334,8 +2354,41 @@ fun MoodJournalCard(
             )
         }
         var editTitle by remember { mutableStateOf(targetEntry.title) }
-        var editNote by remember { mutableStateOf(targetEntry.note) }
+        var editNoteField by remember { mutableStateOf(TextFieldValue(targetEntry.note)) }
+        var editSpans by remember { mutableStateOf(targetEntry.spans) }
         var editBg by remember { mutableIntStateOf(targetEntry.cardBgArgb) }
+
+        fun applyEditStyle(
+            toggleBold: Boolean = false,
+            toggleItalic: Boolean = false,
+            toggleUnderline: Boolean = false,
+            highlightArgb: Int? = null
+        ) {
+            val sel = editNoteField.selection
+            val start = minOf(sel.start, sel.end)
+            val end = maxOf(sel.start, sel.end)
+            if (start < end) {
+                editSpans = editSpans + RichSpanData(
+                    start = start,
+                    end = end,
+                    bold = toggleBold,
+                    italic = toggleItalic,
+                    underline = toggleUnderline,
+                    highlightColorArgb = highlightArgb
+                )
+            }
+        }
+
+        fun clearEditStyle() {
+            val sel = editNoteField.selection
+            val start = minOf(sel.start, sel.end)
+            val end = maxOf(sel.start, sel.end)
+            editSpans = if (start < end) {
+                editSpans.filterNot { sp -> sp.start >= start && sp.end <= end }
+            } else {
+                emptyList()
+            }
+        }
 
         AlertDialog(
             onDismissRequest = { editingEntry = null },
@@ -2373,9 +2426,53 @@ fun MoodJournalCard(
                         modifier = Modifier.fillMaxWidth()
                     )
 
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        IconButton(
+                            onClick = { applyEditStyle(toggleBold = true) },
+                            modifier = Modifier.size(30.dp).clip(RoundedCornerShape(8.dp)).background(BgCream)
+                        ) {
+                            Icon(Icons.Rounded.FormatBold, contentDescription = "Negrito", tint = TextDark, modifier = Modifier.size(16.dp))
+                        }
+                        IconButton(
+                            onClick = { applyEditStyle(toggleItalic = true) },
+                            modifier = Modifier.size(30.dp).clip(RoundedCornerShape(8.dp)).background(BgCream)
+                        ) {
+                            Icon(Icons.Rounded.FormatItalic, contentDescription = "Itálico", tint = TextDark, modifier = Modifier.size(16.dp))
+                        }
+                        IconButton(
+                            onClick = { applyEditStyle(toggleUnderline = true) },
+                            modifier = Modifier.size(30.dp).clip(RoundedCornerShape(8.dp)).background(BgCream)
+                        ) {
+                            Icon(Icons.Rounded.FormatUnderlined, contentDescription = "Sublinhado", tint = TextDark, modifier = Modifier.size(16.dp))
+                        }
+                        IconButton(
+                            onClick = { applyEditStyle(highlightArgb = 0xFFFEF08A.toInt()) },
+                            modifier = Modifier.size(30.dp).clip(RoundedCornerShape(8.dp)).background(Color(0xFFFEF08A))
+                        ) {
+                            Icon(Icons.Rounded.BorderColor, contentDescription = "Marca-texto", tint = TextDark, modifier = Modifier.size(15.dp))
+                        }
+                        if (editSpans.isNotEmpty()) {
+                            IconButton(
+                                onClick = { clearEditStyle() },
+                                modifier = Modifier.size(30.dp).clip(RoundedCornerShape(8.dp)).background(BgCream)
+                            ) {
+                                Icon(Icons.Rounded.FormatClear, contentDescription = "Limpar formatação", tint = TextMuted, modifier = Modifier.size(15.dp))
+                            }
+                        }
+                    }
+
                     OutlinedTextField(
-                        value = editNote,
-                        onValueChange = { editNote = it },
+                        value = editNoteField,
+                        onValueChange = { updated ->
+                            editSpans = adjustSpansForTextEdit(editNoteField.text, updated.text, editSpans)
+                            editNoteField = updated
+                        },
                         label = { Text("Texto") },
                         shape = RoundedCornerShape(14.dp),
                         modifier = Modifier
@@ -2410,17 +2507,12 @@ fun MoodJournalCard(
                     onClick = {
                         val idx = entries.indexOfFirst { it.id == targetEntry.id }
                         if (idx >= 0) {
-                            val adjustedSpans = adjustSpansForTextEdit(
-                                oldText = targetEntry.note,
-                                newText = editNote.trim(),
-                                oldSpans = targetEntry.spans
-                            )
                             entries[idx] = targetEntry.copy(
                                 moodEmoji = editMood.first,
                                 moodLabel = editMood.second,
                                 title = editTitle.trim(),
-                                note = editNote.trim(),
-                                spans = adjustedSpans,
+                                note = editNoteField.text.trim(),
+                                spans = editSpans,
                                 cardBgArgb = editBg
                             )
                             onSave()
@@ -2670,6 +2762,7 @@ fun MedicationsSectionCard(
     onSave: () -> Unit
 ) {
     val context = LocalContext.current
+    val exactAlarmAllowed = remember { ReminderScheduler.canScheduleExactAlarms(context) }
     var medName by remember { mutableStateOf("") }
     var dosage by remember { mutableStateOf("") }
     var hour by remember { mutableIntStateOf(8) }
@@ -2698,6 +2791,39 @@ fun MedicationsSectionCard(
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(modifier = Modifier.padding(18.dp)) {
+            if (!exactAlarmAllowed && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = TodaySoftBg,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 12.dp)
+                        .clickable { ReminderScheduler.openExactAlarmSettings(context) }
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(Icons.Rounded.Alarm, contentDescription = null, tint = TodayAmber, modifier = Modifier.size(20.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Ativar permissão de alarmes exatos",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = TextDark
+                            )
+                            Text(
+                                text = "Toque para garantir que os alertas toquem no minuto certo",
+                                fontSize = 11.sp,
+                                color = TextMuted
+                            )
+                        }
+                        Icon(Icons.Rounded.ChevronRight, contentDescription = null, tint = TodayAmber)
+                    }
+                }
+            }
+
             OutlinedTextField(
                 value = medName,
                 onValueChange = { medName = it },
