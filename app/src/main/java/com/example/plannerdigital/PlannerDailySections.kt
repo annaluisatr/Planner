@@ -1,7 +1,6 @@
 package com.example.plannerdigital
 
 import android.net.Uri
-import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
@@ -95,15 +94,7 @@ fun DailyView(
 
     val dailyTasks = remember(selectedDate, syncVersion) {
         mutableStateListOf<CheckItem>().apply {
-            addAll(storage.previewTasksForDate(selectedDate, defaultTasksForToday))
-        }
-    }
-
-    LaunchedEffect(selectedDate, syncVersion) {
-        val persisted = storage.getTasksForDateWithRecurrence(selectedDate, defaultTasksForToday)
-        if (persisted != dailyTasks.toList()) {
-            dailyTasks.clear()
-            dailyTasks.addAll(persisted)
+            addAll(storage.getTasksForDateWithRecurrence(selectedDate, defaultTasksForToday))
         }
     }
 
@@ -1045,7 +1036,6 @@ fun TasksSectionCard(
         )
     }
 
-
     if (showMigrateDialog) {
         val selectedIds = remember(pastPendingTasks) {
             mutableStateMapOf<Long, Boolean>().apply {
@@ -1767,7 +1757,7 @@ fun HabitTrackerCard(
                                 } else {
                                     periodDays.add(selectedIso)
                                     if (currentLog.flowIntensity.isEmpty()) {
-                                        cycleDayLogs[selectedIso] = currentLog.copy(flowIntensity = "Médio")
+                                        cycleDayLogs[selectedIso] = currentLog.copy(flowIntensity = "Moderado")
                                         onSaveCycleLogs()
                                     }
                                 }
@@ -1850,7 +1840,7 @@ fun HabitTrackerCard(
                         modifier = Modifier.horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        listOf("Nenhum", "Leve", "Médio", "Intenso", "Escape").forEach { opt ->
+                        listOf("Nenhum", "Leve", "Moderado", "Intenso", "Escape").forEach { opt ->
                             val active = (opt == "Nenhum" && flow.isEmpty()) || flow == opt
                             FilterChip(
                                 selected = active,
@@ -1958,10 +1948,12 @@ fun HabitTrackerCard(
                         } else {
                             cycleDayLogs.remove(selectedIso)
                         }
-                        if (flow.isNotEmpty() && !periodDays.contains(selectedIso)) {
-                            periodDays.add(selectedIso)
-                            onSavePeriod()
+                        if (flow.isNotEmpty()) {
+                            if (!periodDays.contains(selectedIso)) periodDays.add(selectedIso)
+                        } else {
+                            periodDays.remove(selectedIso)
                         }
+                        onSavePeriod()
                         onSaveCycleLogs()
                         showCycleDialog = false
                     },
@@ -2192,7 +2184,7 @@ fun MoodJournalCard(
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     attachedPhotos.forEach { fileName ->
-                        val bmp = remember(fileName) { DiaryPhotoStorage.loadBitmap(context, fileName) }
+                        val bmp = remember(fileName) { DiaryPhotoStorage.loadBitmap(context, fileName, 300) }
                         if (bmp != null) {
                             Box(modifier = Modifier.size(72.dp)) {
                                 Image(
@@ -2225,7 +2217,8 @@ fun MoodJournalCard(
 
             Button(
                 onClick = {
-                    if (noteField.text.isNotBlank() || title.isNotBlank() || attachedPhotos.isNotEmpty()) {
+                    val (cleanNote, cleanSpans) = trimTextAndSpans(noteField.text, spans)
+                    if (cleanNote.isNotBlank() || title.isNotBlank() || attachedPhotos.isNotEmpty()) {
                         val displayStr = if (selectedDate == LocalDate.now()) {
                             "Hoje"
                         } else {
@@ -2239,8 +2232,8 @@ fun MoodJournalCard(
                                 moodEmoji = selectedMood.first,
                                 moodLabel = selectedMood.second,
                                 title = title.trim(),
-                                note = noteField.text.trim(),
-                                spans = spans,
+                                note = cleanNote,
+                                spans = cleanSpans,
                                 photoPaths = attachedPhotos.toList(),
                                 cardBgArgb = selectedCardBg
                             )
@@ -2335,7 +2328,7 @@ fun MoodJournalCard(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 entry.photoPaths.forEach { fileName ->
-                                    val bmp = remember(fileName) { DiaryPhotoStorage.loadBitmap(context, fileName) }
+                                    val bmp = remember(fileName) { DiaryPhotoStorage.loadBitmap(context, fileName, 360) }
                                     if (bmp != null) {
                                         Image(
                                             bitmap = bmp.asImageBitmap(),
@@ -2516,12 +2509,13 @@ fun MoodJournalCard(
                     onClick = {
                         val idx = entries.indexOfFirst { it.id == targetEntry.id }
                         if (idx >= 0) {
+                            val (cleanNote, cleanSpans) = trimTextAndSpans(editNoteField.text, editSpans)
                             entries[idx] = targetEntry.copy(
                                 moodEmoji = editMood.first,
                                 moodLabel = editMood.second,
                                 title = editTitle.trim(),
-                                note = editNoteField.text.trim(),
-                                spans = editSpans,
+                                note = cleanNote,
+                                spans = cleanSpans,
                                 cardBgArgb = editBg
                             )
                             onSave()
@@ -3682,7 +3676,7 @@ fun WheelTimePickerDialog(
                             onValueChange = { raw ->
                                 val digits = raw.filter { it.isDigit() }.take(2)
                                 manualHourText = digits
-                                digits.toIntOrNull()?.let { if (it in 0..23) selectedHour = it }
+                                digits.toIntOrNull()?.let { selectedHour = it.coerceIn(0, 23) }
                             },
                             label = { Text("Hora") },
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
@@ -3702,7 +3696,7 @@ fun WheelTimePickerDialog(
                             onValueChange = { raw ->
                                 val digits = raw.filter { it.isDigit() }.take(2)
                                 manualMinuteText = digits
-                                digits.toIntOrNull()?.let { if (it in 0..59) selectedMinute = it }
+                                digits.toIntOrNull()?.let { selectedMinute = it.coerceIn(0, 59) }
                             },
                             label = { Text("Min") },
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
@@ -3794,7 +3788,7 @@ fun WheelTimePickerDialog(
         },
         confirmButton = {
             Button(
-                onClick = { onConfirm(selectedHour, selectedMinute) },
+                onClick = { onConfirm(selectedHour.coerceIn(0, 23), selectedMinute.coerceIn(0, 59)) },
                 colors = ButtonDefaults.buttonColors(containerColor = RosePrimary)
             ) {
                 Text("Confirmar")
