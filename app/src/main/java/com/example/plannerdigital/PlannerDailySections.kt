@@ -2,7 +2,10 @@ package com.example.plannerdigital
 
 import android.app.TimePickerDialog
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
+import android.os.Build
+import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -75,6 +78,7 @@ fun DailyViewWithPager(
     onSectionChange: (PlannerSection) -> Unit,
     storage: PlannerStorage,
     dailySyncVersion: Int = 0,
+    exactAlarmAllowed: Boolean = true,
     overdueCount: Int = 0,
     onOpenOverdueModal: () -> Unit = {},
     onQuickMoveOverdueToToday: () -> Unit = {},
@@ -147,6 +151,7 @@ fun DailyViewWithPager(
         SingleDayUnifiedScrollPage(
             pageDate = pageDate,
             storage = storage,
+            exactAlarmAllowed = exactAlarmAllowed,
             overdueCount = overdueCount,
             onOpenOverdueModal = onOpenOverdueModal,
             onQuickMoveOverdueToToday = onQuickMoveOverdueToToday,
@@ -197,6 +202,7 @@ fun DailyViewWithPager(
 fun SingleDayUnifiedScrollPage(
     pageDate: LocalDate,
     storage: PlannerStorage,
+    exactAlarmAllowed: Boolean,
     overdueCount: Int,
     onOpenOverdueModal: () -> Unit,
     onQuickMoveOverdueToToday: () -> Unit,
@@ -240,7 +246,6 @@ fun SingleDayUnifiedScrollPage(
     var undatedInputText by remember { mutableStateOf("") }
     var isUndatedExpanded by remember { mutableStateOf(true) }
 
-    // Estados de Filtro (Ocultar concluídos) e Ordenação
     var hideCompletedTasks by remember { mutableStateOf(false) }
     var sortOptionTasks by remember { mutableStateOf(ListSortOption.DEFAULT) }
 
@@ -250,7 +255,6 @@ fun SingleDayUnifiedScrollPage(
     var hideCompletedWork by remember { mutableStateOf(false) }
     var sortOptionWork by remember { mutableStateOf(ListSortOption.DEFAULT) }
 
-    // Estado do Modal de Edição Rápida
     var quickEditTarget by remember { mutableStateOf<QuickEditTarget?>(null) }
     var editingCheckItem by remember { mutableStateOf<CheckItem?>(null) }
     var editingMedication by remember { mutableStateOf<MedicationReminderItem?>(null) }
@@ -1123,6 +1127,7 @@ fun SingleDayUnifiedScrollPage(
             PlannerSection.LEMBRETES -> medicationRemindersItems(
                 context = context,
                 pageDate = pageDate,
+                exactAlarmAllowed = exactAlarmAllowed,
                 medNameInput = medNameInput,
                 onMedNameChange = { medNameInput = it },
                 medDoseInput = medDoseInput,
@@ -2376,6 +2381,7 @@ fun LazyListScope.dailyTasksWithRemindersItems(
 fun LazyListScope.medicationRemindersItems(
     context: Context,
     pageDate: LocalDate,
+    exactAlarmAllowed: Boolean,
     medNameInput: String,
     onMedNameChange: (String) -> Unit,
     medDoseInput: String,
@@ -2391,6 +2397,77 @@ fun LazyListScope.medicationRemindersItems(
     onClearTaskReminder: (CheckItem) -> Unit
 ) {
     val pageIso = pageDate.toString()
+
+    // Aviso discreto apenas quando a permissão de alarmes exatos estiver pendente no Android 12+
+    if (!exactAlarmAllowed && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        item(key = "exact_alarm_permission_notice") {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(TodaySoftBg)
+                    .border(1.dp, TodayAmber.copy(alpha = 0.55f), RoundedCornerShape(16.dp))
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.AlarmOff,
+                        contentDescription = null,
+                        tint = TodayAmber,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Column {
+                        Text(
+                            text = "Alarmes exatos desativados",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = TextDark
+                        )
+                        Text(
+                            text = "Ative para que os horários não atrasem",
+                            fontSize = 11.sp,
+                            color = TextMuted
+                        )
+                    }
+                }
+
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(9.dp))
+                        .background(TodayAmber)
+                        .clickable {
+                            try {
+                                val intent = Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM).apply {
+                                    data = Uri.parse("package:${context.packageName}")
+                                }
+                                context.startActivity(intent)
+                            } catch (_: Exception) {
+                                Toast.makeText(
+                                    context,
+                                    "Abra as configurações do app para autorizar alarmes.",
+                                    Toast.LENGTH_LONG
+                                ).show()
+                            }
+                        }
+                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                ) {
+                    Text(
+                        text = "Ativar",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = Color.White
+                    )
+                }
+            }
+        }
+    }
 
     item(key = "med_input_card") {
         Card(
