@@ -79,11 +79,13 @@ fun isMedicationScheduledForDate(med: MedicationReminderItem, targetDate: LocalD
 
 fun getMedicationDailyDoseTimes(med: MedicationReminderItem): List<String> {
     val type = MedicationScheduleType.fromCode(med.scheduleTypeCode)
+    val safeHour = med.hour.coerceIn(0, 23)
+    val safeMin = med.minute.coerceIn(0, 59)
     if (type != MedicationScheduleType.INTERVAL_HOURS) {
-        return listOf(String.format(Locale.US, "%02d:%02d", med.hour, med.minute))
+        return listOf(String.format(Locale.US, "%02d:%02d", safeHour, safeMin))
     }
     val step = med.intervalHours.coerceIn(1, 24)
-    val startTotalMin = med.hour * 60 + med.minute
+    val startTotalMin = safeHour * 60 + safeMin
     val times = mutableListOf<String>()
     var curMin = startTotalMin
     var safety = 0
@@ -212,26 +214,34 @@ object ReminderScheduler {
         forceNext: Boolean = false
     ): LocalDateTime? {
         val type = MedicationScheduleType.fromCode(med.scheduleTypeCode)
-        val parsedStart = runCatching { LocalDate.parse(med.startDateIso) }.getOrNull() ?: now.toLocalDate()
         val threshold = if (forceNext) now.plusSeconds(65) else now
 
         if (type == MedicationScheduleType.INTERVAL_HOURS) {
-            val stepHours = med.intervalHours.coerceIn(1, 24).toLong()
-            val anchorDate = if (parsedStart.isAfter(now.toLocalDate())) parsedStart else now.toLocalDate()
-            var candidate = LocalDateTime.of(anchorDate, LocalTime.of(med.hour, med.minute))
-            while (candidate.isAfter(threshold.plusHours(stepHours))) {
-                candidate = candidate.minusHours(stepHours)
+            val dailyTimes = getMedicationDailyDoseTimes(med).mapNotNull {
+                runCatching { LocalTime.parse(it) }.getOrNull()
+            }.sorted()
+            if (dailyTimes.isEmpty()) return null
+
+            for (offset in 0..7) {
+                val d = now.toLocalDate().plusDays(offset.toLong())
+                if (isMedicationScheduledForDate(med, d)) {
+                    for (t in dailyTimes) {
+                        val candidate = LocalDateTime.of(d, t)
+                        if (candidate.isAfter(threshold)) {
+                            return candidate
+                        }
+                    }
+                }
             }
-            while (!candidate.isAfter(threshold)) {
-                candidate = candidate.plusHours(stepHours)
-            }
-            return candidate
+            return null
         }
 
+        val safeHour = med.hour.coerceIn(0, 23)
+        val safeMinute = med.minute.coerceIn(0, 59)
         for (offset in 0..60) {
             val d = now.toLocalDate().plusDays(offset.toLong())
             if (isMedicationScheduledForDate(med, d)) {
-                val candidate = LocalDateTime.of(d, LocalTime.of(med.hour, med.minute))
+                val candidate = LocalDateTime.of(d, LocalTime.of(safeHour, safeMinute))
                 if (candidate.isAfter(threshold)) {
                     return candidate
                 }
@@ -308,7 +318,7 @@ object ReminderScheduler {
         hour: Int,
         minute: Int
     ) {
-        val triggerDateTime = LocalDateTime.of(date, LocalTime.of(hour, minute))
+        val triggerDateTime = LocalDateTime.of(date, LocalTime.of(hour.coerceIn(0, 23), minute.coerceIn(0, 59)))
         if (!triggerDateTime.isAfter(LocalDateTime.now())) return
 
         val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
@@ -688,6 +698,17 @@ fun adjustSpansForTextEdit(
     }
 }
 
+fun trimTextAndSpans(rawText: String, rawSpans: List<RichSpanData>): Pair<String, List<RichSpanData>> {
+    val leadingSpaces = rawText.indexOfFirst { !it.isWhitespace() }.let { if (it < 0) rawText.length else it }
+    val trimmed = rawText.trim()
+    val adjusted = rawSpans.mapNotNull { sp ->
+        val s = (sp.start - leadingSpaces).coerceIn(0, trimmed.length)
+        val e = (sp.end - leadingSpaces).coerceIn(s, trimmed.length)
+        if (s < e) sp.copy(start = s, end = e) else null
+    }
+    return trimmed to adjusted
+}
+
 object DiaryPhotoStorage {
     fun getPhotosDir(context: Context): File {
         val dir = File(context.filesDir, "diary_photos")
@@ -731,11 +752,18 @@ object DiaryPhotoStorage {
         }
     }
 
-    fun loadBitmap(context: Context, fileName: String): Bitmap? {
+    fun loadBitmap(context: Context, fileName: String, maxReqSize: Int = 512): Bitmap? {
         return try {
             val file = File(getPhotosDir(context), fileName)
             if (!file.exists()) return null
-            BitmapFactory.decodeFile(file.absolutePath)
+            val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(file.absolutePath, boundsOpts)
+            var sampleSize = 1
+            while (boundsOpts.outWidth / sampleSize > maxReqSize || boundsOpts.outHeight / sampleSize > maxReqSize) {
+                sampleSize *= 2
+            }
+            val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+            BitmapFactory.decodeFile(file.absolutePath, decodeOpts)
         } catch (_: Exception) {
             null
         }
@@ -869,15 +897,17 @@ class PlannerStorage(private val context: Context) {
         val existing = loadCheckList(key, defaultToday).toMutableList()
         val rules = loadRecurringRules()
 
-        rules.forEach { rule ->
+        rules.forEachIndexed { idx, rule ->
             if (ruleAppliesToDate(rule, date)) {
                 val alreadyExists = existing.any {
                     (it.recurringRuleId != null && it.recurringRuleId == rule.id) ||
                         (it.recurringRuleId == null && it.text.equals(rule.text, ignoreCase = true))
                 }
                 if (!alreadyExists) {
+                    val deterministicId = (rule.id * 31L) + date.toEpochDay() + idx
                     existing.add(
                         CheckItem(
+                            id = deterministicId,
                             text = rule.text,
                             recurrenceCode = rule.recurrence.code,
                             recurringRuleId = rule.id
@@ -891,19 +921,22 @@ class PlannerStorage(private val context: Context) {
 
     fun getTasksForDateWithRecurrence(date: LocalDate, defaultToday: List<CheckItem>): List<CheckItem> {
         val key = "daily_tasks_$date"
+        val hadSavedKey = prefs.contains(key)
         val existing = loadCheckList(key, defaultToday).toMutableList()
         val rules = loadRecurringRules()
-        var modified = false
+        var modified = !hadSavedKey && existing.isNotEmpty()
 
-        rules.forEach { rule ->
+        rules.forEachIndexed { idx, rule ->
             if (ruleAppliesToDate(rule, date)) {
                 val alreadyExists = existing.any {
                     (it.recurringRuleId != null && it.recurringRuleId == rule.id) ||
                         (it.recurringRuleId == null && it.text.equals(rule.text, ignoreCase = true))
                 }
                 if (!alreadyExists) {
+                    val deterministicId = (rule.id * 31L) + date.toEpochDay() + idx
                     existing.add(
                         CheckItem(
+                            id = deterministicId,
                             text = rule.text,
                             recurrenceCode = rule.recurrence.code,
                             recurringRuleId = rule.id
@@ -926,7 +959,7 @@ class PlannerStorage(private val context: Context) {
         val dstKey = "daily_tasks_$targetDate"
 
         val srcList = loadCheckList(srcKey, emptyList()).toMutableList()
-        srcList.removeAll { it.id == task.id }
+        srcList.removeAll { it.id == task.id || (task.recurringRuleId != null && it.recurringRuleId == task.recurringRuleId) }
         saveCheckList(srcKey, srcList)
 
         if (task.recurringRuleId != null) {
@@ -985,6 +1018,7 @@ class PlannerStorage(private val context: Context) {
         val targetKey = "daily_tasks_$targetDate"
         val targetList = loadCheckList(targetKey, emptyList()).toMutableList()
         var movedCount = 0
+        val baseNano = System.nanoTime()
 
         val bySource = tasksToMove.groupBy { it.sourceDate }
         bySource.forEach { (srcDate, entries) ->
@@ -992,8 +1026,9 @@ class PlannerStorage(private val context: Context) {
             val srcList = loadCheckList(srcKey, emptyList()).toMutableList()
             entries.forEach { entry ->
                 srcList.removeAll { it.id == entry.item.id }
+                ReminderScheduler.cancelReminder(context, entry.item.id)
                 if (targetList.none { it.text.equals(entry.item.text, ignoreCase = true) && !it.isDone }) {
-                    targetList.add(0, entry.item.copy(id = System.nanoTime() + movedCount, reminderTime = ""))
+                    targetList.add(0, entry.item.copy(id = baseNano + movedCount + 1L, reminderTime = ""))
                     movedCount++
                 }
             }
@@ -1411,15 +1446,15 @@ class PlannerStorage(private val context: Context) {
                     id = obj.optLong("id", System.nanoTime() + i),
                     name = obj.getString("name"),
                     dosageOrNote = obj.optString("dosageOrNote", ""),
-                    hour = obj.getInt("hour"),
-                    minute = obj.getInt("minute"),
+                    hour = obj.getInt("hour").coerceIn(0, 23),
+                    minute = obj.getInt("minute").coerceIn(0, 59),
                     isActive = obj.optBoolean("isActive", true),
                     takenDates = takenState,
                     scheduleTypeCode = obj.optString("scheduleTypeCode", MedicationScheduleType.DAILY.code),
                     selectedDaysOfWeek = parsedDays,
-                    intervalHours = obj.optInt("intervalHours", 8),
-                    cycleActiveDays = obj.optInt("cycleActiveDays", 21),
-                    cyclePauseDays = obj.optInt("cyclePauseDays", 7),
+                    intervalHours = obj.optInt("intervalHours", 8).coerceIn(1, 24),
+                    cycleActiveDays = obj.optInt("cycleActiveDays", 21).coerceAtLeast(1),
+                    cyclePauseDays = obj.optInt("cyclePauseDays", 7).coerceAtLeast(0),
                     startDateIso = obj.optString("startDateIso", LocalDate.now().toString())
                 )
             }
