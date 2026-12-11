@@ -76,6 +76,39 @@ fun isMedicationScheduledForDate(med: MedicationReminderItem, targetDate: LocalD
     }
 }
 
+fun getMedicationDailyDoseTimes(med: MedicationReminderItem): List<String> {
+    val type = MedicationScheduleType.fromCode(med.scheduleTypeCode)
+    if (type != MedicationScheduleType.INTERVAL_HOURS) {
+        return listOf(String.format("%02d:%02d", med.hour, med.minute))
+    }
+    val step = med.intervalHours.coerceIn(1, 24)
+    val startTotalMin = med.hour * 60 + med.minute
+    val times = mutableListOf<String>()
+    var curMin = startTotalMin
+    var safety = 0
+    while (safety < 24) {
+        val h = (curMin / 60) % 24
+        val m = curMin % 60
+        val label = String.format("%02d:%02d", h, m)
+        if (times.contains(label)) break
+        times.add(label)
+        curMin += step * 60
+        safety++
+    }
+    return times.sorted()
+}
+
+fun getMedicationDoseKey(dateIso: String, timeStr: String): String = "${dateIso}_$timeStr"
+
+fun isMedicationFullyTakenOnDate(med: MedicationReminderItem, dateIso: String): Boolean {
+    val times = getMedicationDailyDoseTimes(med)
+    if (times.size <= 1) {
+        val singleKey = getMedicationDoseKey(dateIso, times.firstOrNull() ?: "")
+        return med.takenDates.contains(dateIso) || med.takenDates.contains(singleKey)
+    }
+    return times.all { t -> med.takenDates.contains(getMedicationDoseKey(dateIso, t)) }
+}
+
 fun formatMedicationScheduleSummary(med: MedicationReminderItem): String {
     return when (MedicationScheduleType.fromCode(med.scheduleTypeCode)) {
         MedicationScheduleType.DAILY -> "Todos os dias"
@@ -95,25 +128,7 @@ fun formatMedicationScheduleSummary(med: MedicationReminderItem): String {
 }
 
 fun formatMedicationDailyTimes(med: MedicationReminderItem): String {
-    val type = MedicationScheduleType.fromCode(med.scheduleTypeCode)
-    if (type != MedicationScheduleType.INTERVAL_HOURS) {
-        return String.format("%02d:%02d", med.hour, med.minute)
-    }
-    val step = med.intervalHours.coerceIn(1, 24)
-    val startTotalMin = med.hour * 60 + med.minute
-    val times = mutableListOf<String>()
-    var curMin = startTotalMin
-    var safety = 0
-    while (safety < 24) {
-        val h = (curMin / 60) % 24
-        val m = curMin % 60
-        val label = String.format("%02d:%02d", h, m)
-        if (times.contains(label)) break
-        times.add(label)
-        curMin += step * 60
-        safety++
-    }
-    return times.joinToString(" • ")
+    return getMedicationDailyDoseTimes(med).joinToString(" • ")
 }
 
 // ==================== RECEPTOR DE REINICIALIZAÇÃO (BOOT_COMPLETED) ====================
@@ -261,7 +276,6 @@ object ReminderScheduler {
         scheduleExactSafe(alarmManager, triggerMillis, pendingIntent)
     }
 
-    // Mantido para compatibilidade caso seja chamado com assinatura antiga
     fun scheduleDailyMedication(
         context: Context,
         id: Long,
@@ -823,11 +837,16 @@ class PlannerStorage(private val context: Context) {
                     TaskRecurrence.WEEKLY -> date.dayOfWeek == startDate.dayOfWeek
                     TaskRecurrence.MONTHLY -> date.dayOfMonth == startDate.dayOfMonth
                 }
-                if (matches && existing.none { it.text.equals(rule.text, ignoreCase = true) }) {
+                val alreadyExists = existing.any {
+                    (it.recurringRuleId != null && it.recurringRuleId == rule.id) ||
+                        (it.recurringRuleId == null && it.text.equals(rule.text, ignoreCase = true))
+                }
+                if (matches && !alreadyExists) {
                     existing.add(
                         CheckItem(
                             text = rule.text,
-                            recurrenceCode = rule.recurrence.code
+                            recurrenceCode = rule.recurrence.code,
+                            recurringRuleId = rule.id
                         )
                     )
                     modified = true
@@ -951,7 +970,8 @@ class PlannerStorage(private val context: Context) {
         }
 
         // 1. Tarefas com data salvas (inclui subtarefas)
-        prefs.all.keys.filter { it.startsWith("daily_tasks_") }.sortedDescending().forEach { key ->
+        val allTaskKeys = prefs.all.keys.filter { it.startsWith("daily_tasks_") }.sortedDescending()
+        allTaskKeys.forEach { key ->
             val dateStr = key.removePrefix("daily_tasks_")
             val parsedDate = runCatching { LocalDate.parse(dateStr) }.getOrNull()
             val formattedDay = parsedDate?.format(DateTimeFormatter.ofPattern("dd/MM/yyyy")) ?: dateStr
@@ -1115,7 +1135,7 @@ class PlannerStorage(private val context: Context) {
     fun exportAllToJson(): String {
         val root = JSONObject()
         root.put("app", "MeuPlanner")
-        root.put("version", 4)
+        root.put("version", 5)
         root.put("exportedAt", LocalDateTime.now().toString())
 
         val stringsObj = JSONObject()
@@ -1238,6 +1258,7 @@ class PlannerStorage(private val context: Context) {
                 put("tag", item.tag)
                 put("reminderTime", item.reminderTime)
                 put("recurrenceCode", item.recurrenceCode)
+                if (item.recurringRuleId != null) put("recurringRuleId", item.recurringRuleId)
                 put("priority", item.priority)
                 put("subtasks", subArr)
             }
@@ -1261,6 +1282,7 @@ class PlannerStorage(private val context: Context) {
                         isDone = sObj.optBoolean("isDone", false)
                     )
                 }
+                val ruleId = if (obj.has("recurringRuleId")) obj.optLong("recurringRuleId") else null
                 CheckItem(
                     id = obj.optLong("id", System.nanoTime() + i),
                     text = obj.getString("text"),
@@ -1268,6 +1290,7 @@ class PlannerStorage(private val context: Context) {
                     tag = obj.optString("tag", ""),
                     reminderTime = obj.optString("reminderTime", ""),
                     recurrenceCode = obj.optString("recurrenceCode", ""),
+                    recurringRuleId = ruleId,
                     priority = obj.optInt("priority", 0),
                     subtasks = parsedSubs
                 )
